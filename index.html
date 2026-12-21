@@ -3,46 +3,137 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>sam.animation</title>
+  <title>sam.animation — living ascii studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
   <canvas id="portrait" aria-label="An animated portrait or video drawn with ASCII characters"></canvas>
 
+  <!-- Subtle animated ambient glow visible on the welcome screen -->
+  <div id="aurora" aria-hidden="true">
+    <span class="orb orb-1"></span>
+    <span class="orb orb-2"></span>
+    <span class="orb orb-3"></span>
+    <div class="grid-sheen"></div>
+  </div>
+
   <!-- Shown only when no photo or video is loaded yet -->
   <div id="welcome" class="is-hidden" aria-hidden="true">
-    <h1>sam.animation</h1>
-    <p>Turn any photo or video into living ASCII art.<br />
-       Everything stays on your computer: nothing is uploaded.</p>
-    <div class="welcome-actions">
-      <label class="button">Choose a photo or video<input id="picker" type="file" accept="image/*,video/*" hidden /></label>
+    <div class="hero-card">
+      <div class="status-pill">
+        <span class="live-dot"></span>
+        <span>100% local · no uploads</span>
+      </div>
+
+      <h1 class="hero-title">sam.animation</h1>
+      <p class="hero-sub">turn your pics &amp; clips into living, glowing ascii.</p>
+
+      <label class="drop-cta" for="picker">
+        <span class="cta-glow" aria-hidden="true"></span>
+        <span class="cta-icon" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 16V4m0 0-4.5 4.5M12 4l4.5 4.5" />
+            <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+          </svg>
+        </span>
+        <span class="cta-text">
+          <strong>Drop or pick media</strong>
+          <small>JPG · PNG · WEBP · MP4 · WEBM</small>
+        </span>
+        <span class="cta-arrow" aria-hidden="true">↗</span>
+        <input id="picker" type="file" accept="image/*,video/*" hidden />
+      </label>
+
+      <div class="hero-vibes" aria-label="Preview color vibe">
+        <button type="button" class="vibe-chip active" data-vibe="original"><span class="swatch sw-og"></span>OG</button>
+        <button type="button" class="vibe-chip" data-vibe="cyber"><span class="swatch sw-cyber"></span>Cyber</button>
+        <button type="button" class="vibe-chip" data-vibe="matrix"><span class="swatch sw-matrix"></span>Matrix</button>
+        <button type="button" class="vibe-chip" data-vibe="sunset"><span class="swatch sw-sunset"></span>Sunset</button>
+        <button type="button" class="vibe-chip" data-vibe="mono"><span class="swatch sw-mono"></span>Mono</button>
+      </div>
+
+      <div class="keycap-row" aria-hidden="true">
+        <span><kbd>Space</kbd> play</span>
+        <span><kbd>V</kbd> vibe</span>
+        <span><kbd>T</kbd> theme</span>
+        <span><kbd>E</kbd> rec</span>
+        <span><kbd>K</kbd> code</span>
+      </div>
     </div>
-    <p class="small">or drop a photo or video anywhere on this page</p>
   </div>
 
   <!-- Shown while dragging a file over the window -->
   <div id="drop-overlay" class="is-hidden" aria-hidden="true">
-    <div class="drop-box">Drop photo or video to load</div>
+    <div class="drop-box">
+      <span class="drop-spark">✦</span>
+      <strong>drop to remix in ascii</strong>
+      <small>photo or video stays on your device</small>
+    </div>
   </div>
 
-  <!-- Subtle floating button in photo mode to grab ASCII / HTML / Live code -->
-  <button id="photo-code-btn" class="is-hidden" type="button" title="Get ASCII / HTML code (K)" aria-label="Get code">&lt;/&gt; Code</button>
+  <!-- Sleek floating top studio HUD (visible once a photo or video loads) -->
+  <header id="top-hud" class="is-hidden" aria-hidden="true">
+    <div class="hud-group hud-brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <span class="brand-name">sam.animation</span>
+      <span id="hud-mode" class="mode-badge">PHOTO</span>
+    </div>
 
-  <!-- Shown when a video is loaded -->
+    <div class="hud-group vibe-bar" role="group" aria-label="Color vibe presets">
+      <button type="button" class="vibe-chip active" data-vibe="original" title="Original colors"><span class="swatch sw-og"></span><span>OG</span></button>
+      <button type="button" class="vibe-chip" data-vibe="cyber" title="Cyber duotone"><span class="swatch sw-cyber"></span><span>Cyber</span></button>
+      <button type="button" class="vibe-chip" data-vibe="matrix" title="Matrix green"><span class="swatch sw-matrix"></span><span>Matrix</span></button>
+      <button type="button" class="vibe-chip" data-vibe="sunset" title="Sunset vaporwave"><span class="swatch sw-sunset"></span><span>Sunset</span></button>
+      <button type="button" class="vibe-chip" data-vibe="mono" title="Editorial monochrome"><span class="swatch sw-mono"></span><span>Mono</span></button>
+    </div>
+
+    <div class="hud-group hud-actions">
+      <button id="hud-theme" type="button" title="Toggle Dark / Paper theme (T)" aria-label="Toggle theme">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+        </svg>
+        <span id="hud-theme-label">Dark</span>
+      </button>
+      <label class="hud-open" title="Open another photo or video">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 5v14M5 12h14" />
+        </svg>
+        <span>New</span>
+        <input id="hud-picker" type="file" accept="image/*,video/*" hidden />
+      </label>
+      <button id="photo-code-btn" class="is-hidden" type="button" title="Get ASCII / HTML code (K)" aria-label="Get code">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="16 18 22 12 16 6" /><polyline points="8 6 2 12 8 18" />
+        </svg>
+        <span>Code</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Floating video dock (shown when a video is loaded) -->
   <div id="video-controls" class="is-hidden" aria-label="Video controls">
-    <button id="vc-play" type="button" title="Play / Pause (Space)" aria-label="Play or pause">❚❚</button>
+    <button id="vc-play" class="icon-btn" type="button" title="Play / Pause (Space)" aria-label="Play or pause">❚❚</button>
     <span id="vc-time">0:00 / 0:00</span>
     <input id="vc-seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek video" />
-    <button id="vc-mute" type="button" title="Mute / Unmute (M)" aria-label="Mute or unmute">🔇</button>
-    <button id="vc-loop" type="button" title="Toggle loop" aria-label="Toggle loop" class="active">↺</button>
+    <button id="vc-mute" class="icon-btn" type="button" title="Mute / Unmute (M)" aria-label="Mute or unmute" aria-pressed="true"></button>
+    <button id="vc-loop" class="icon-btn active" type="button" title="Toggle loop" aria-label="Toggle loop">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <polyline points="17 1 21 5 17 9" /><path d="M3 11V9a4 4 0 0 1 4-4h14" />
+        <polyline points="7 23 3 19 7 15" /><path d="M21 13v2a4 4 0 0 1-4 4H3" />
+      </svg>
+    </button>
     <select id="vc-speed" title="Playback speed" aria-label="Playback speed">
       <option value="0.5">0.5×</option>
       <option value="1" selected>1×</option>
       <option value="1.5">1.5×</option>
       <option value="2">2×</option>
     </select>
+    <span class="dock-sep" aria-hidden="true"></span>
     <button id="vc-bg" type="button" title="Toggle background removal (B)" aria-label="Toggle background removal">BG: Full</button>
-    <button id="vc-record" type="button" title="Record ASCII video as WebM (E)" aria-label="Record ASCII video">● Rec</button>
+    <button id="vc-record" type="button" title="Record ASCII video as WebM (E)" aria-label="Record ASCII video"><span class="rec-dot"></span><span>Rec</span></button>
     <button id="vc-code" type="button" title="Get ASCII / HTML / Live code (K)" aria-label="Get code">&lt;/&gt; Code</button>
     <label class="vc-open" title="Open another photo or video">Open<input id="vc-picker" type="file" accept="image/*,video/*" hidden /></label>
   </div>
@@ -51,7 +142,10 @@
   <div id="code-modal" class="is-hidden" role="dialog" aria-modal="true" aria-labelledby="code-modal-title">
     <div class="code-card">
       <div class="code-header">
-        <span id="code-modal-title">Export Code</span>
+        <div class="code-title-wrap">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span id="code-modal-title">Export Code</span>
+        </div>
         <div class="code-tabs" role="tablist">
           <button type="button" class="code-tab active" data-tab="txt" role="tab" aria-selected="true">ASCII Text</button>
           <button type="button" class="code-tab" data-tab="html" role="tab" aria-selected="false">Colored HTML</button>
@@ -61,7 +155,7 @@
       </div>
 
       <div id="code-video-options" class="code-options" hidden>
-        <button id="code-capture-btn" type="button">● Capture clip code</button>
+        <button id="code-capture-btn" type="button"><span class="rec-dot"></span><span>Capture clip code</span></button>
         <label class="code-opt"><input id="code-color" type="checkbox" checked /> Color</label>
         <label class="code-opt">Width
           <select id="code-cols">

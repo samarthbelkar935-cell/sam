@@ -30,6 +30,13 @@
 
   let settings = window.PORTRAIT_SETTINGS || {};
   let theme = localStorage.getItem("ascii-theme") || "dark"; // "dark" | "paper"
+  const VIBES = ["original", "cyber", "matrix", "sunset", "mono"];
+  const VIBE_LABELS = { original: "OG", cyber: "Cyber", matrix: "Matrix", sunset: "Sunset", mono: "Mono" };
+  let vibe = VIBES.includes(localStorage.getItem("ascii-vibe")) ? localStorage.getItem("ascii-vibe") : "original";
+  const SVG_MUTE = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`;
+  const SVG_SOUND = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`;
+  document.body.dataset.theme = theme;
+  document.body.dataset.vibe = vibe;
   let mode = "none";       // "none" | "photo" | "video"
   let image = null;
   let video = null;
@@ -173,18 +180,61 @@
     cell.ink = ink;
     cell.ch = cell.wisp || RAMP[clamp(Math.round(ink * (RAMP.length - 1)), 0, RAMP.length - 1)];
 
-    const grey = (R + G + B) / 3, sat = 1.35;
-    let r = grey + (R - grey) * sat, g = grey + (G - grey) * sat, b = grey + (B - grey) * sat;
-    const m = Math.max(r, g, b, 1);
-    const value = dark ? 120 + ink * 135 : 110 - ink * 100;
-    r = clamp((r / m) * value, 0, 255) | 0;
-    g = clamp((g / m) * value, 0, 255) | 0;
-    b = clamp((b / m) * value, 0, 255) | 0;
-    const key = ((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2);
+    let r, g, b;
+    if (vibe === "original") {
+      const grey = (R + G + B) / 3, sat = 1.35;
+      r = grey + (R - grey) * sat; g = grey + (G - grey) * sat; b = grey + (B - grey) * sat;
+      const m = Math.max(r, g, b, 1);
+      const value = dark ? 120 + ink * 135 : 110 - ink * 100;
+      r = clamp((r / m) * value, 0, 255) | 0;
+      g = clamp((g / m) * value, 0, 255) | 0;
+      b = clamp((b / m) * value, 0, 255) | 0;
+    } else if (vibe === "cyber") {
+      // Electric magenta shadows -> indigo mid -> neon cyan highlights
+      const t = dark ? ink : 1 - ink;
+      if (dark) {
+        r = 225 - t * 185; g = 60 + t * 175; b = 170 + t * 82;
+      } else {
+        r = 190 - t * 175; g = 25 + t * 120; b = 140 + t * 35;
+      }
+      r = clamp(r, 0, 255) | 0; g = clamp(g, 0, 255) | 0; b = clamp(b, 0, 255) | 0;
+    } else if (vibe === "matrix") {
+      // Iconic phosphor green
+      const t = ink;
+      if (dark) {
+        r = t > 0.72 ? (t - 0.72) * 480 : 12;
+        g = 85 + t * 170;
+        b = t > 0.78 ? (t - 0.78) * 420 : 38 + t * 40;
+      } else {
+        r = 10 + (1 - t) * 40;
+        g = 110 + (1 - t) * 65;
+        b = 45 + (1 - t) * 35;
+      }
+      r = clamp(r, 0, 255) | 0; g = clamp(g, 0, 255) | 0; b = clamp(b, 0, 255) | 0;
+    } else if (vibe === "sunset") {
+      // Vaporwave plum -> coral -> warm gold
+      const t = dark ? ink : 1 - ink;
+      if (dark) {
+        r = 140 + t * 115;
+        g = 45 + t * t * 185;
+        b = 210 - t * 135;
+      } else {
+        r = 115 + t * 115;
+        g = 22 + t * 72;
+        b = 145 - t * 115;
+      }
+      r = clamp(r, 0, 255) | 0; g = clamp(g, 0, 255) | 0; b = clamp(b, 0, 255) | 0;
+    } else {
+      // Editorial monochrome
+      const v = dark ? (115 + ink * 140) | 0 : (115 - ink * 102) | 0;
+      r = g = b = clamp(v, 0, 255);
+    }
+    const vIdx = VIBES.indexOf(vibe) + 1;
+    const key = (vIdx << 18) | ((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2);
     let col = colorCache.get(key);
     if (!col) {
       col = `rgb(${r & 252},${g & 252},${b & 252})`;
-      if (colorCache.size < 8192) colorCache.set(key, col);
+      if (colorCache.size < 16384) colorCache.set(key, col);
     }
     cell.color = col;
   }
@@ -692,14 +742,20 @@
     }
   }
 
-  // Character + colour for every cell depend on the theme.
+  // Character + colour for every cell depend on the theme & vibe preset.
   function applyTheme() {
     document.body.dataset.theme = theme;
+    document.body.dataset.vibe = vibe;
+    const themeLbl = document.getElementById("hud-theme-label");
+    if (themeLbl) themeLbl.textContent = theme === "dark" ? "Dark" : "Paper";
     for (const cell of cells) {
       if (cell.visible === false) continue;
       styleCell(cell);
     }
     makeGrain();
+    if (typeof isShown === "function" && typeof codeModal !== "undefined" && isShown(codeModal)) {
+      renderCodeModal();
+    }
   }
 
   // Collect the cells inside each eye so we can blink and move the pupils.
@@ -1069,6 +1125,7 @@
     capturedFrames = [];
     clearTimeout(idleTimer);
     if (vcBar) { setShown(vcBar, false); vcBar.classList.remove("is-idle"); }
+    if (topHud) { setShown(topHud, false); topHud.classList.remove("is-idle"); }
     setShown(photoCodeBtn, false);
     lastShownTime = "";
     lastSeekVal = -1;
@@ -1084,6 +1141,9 @@
       if (newSettings) settings = newSettings;
       startTime = performance.now();
       build();
+      setShown(aurora, false);
+      setShown(topHud, true);
+      if (hudMode) hudMode.textContent = "PHOTO";
       setShown(photoCodeBtn, true);
     };
     img.onerror = () => {
@@ -1119,6 +1179,9 @@
       if (newSettings) settings = newSettings;
       startTime = performance.now();
       build();
+      setShown(aurora, false);
+      setShown(topHud, true);
+      if (hudMode) hudMode.textContent = "VIDEO";
       setShown(vcBar, true);
       updateVideoButtons();
       pokeControls();
@@ -1155,6 +1218,12 @@
 
   // ---------- Choosing a photo or video in the browser ----------
   const welcome = document.getElementById("welcome");
+  const aurora = document.getElementById("aurora");
+  const topHud = document.getElementById("top-hud");
+  const hudMode = document.getElementById("hud-mode");
+  const hudTheme = document.getElementById("hud-theme");
+  const hudPicker = document.getElementById("hud-picker");
+  const vibeChips = Array.from(document.querySelectorAll(".vibe-chip"));
   const dropOverlay = document.getElementById("drop-overlay");
   const toast = document.getElementById("toast");
   const showToast = (html, autoHideMs = 0) => {
@@ -1171,6 +1240,36 @@
     }
   };
 
+  function syncVibeChips() {
+    vibeChips.forEach((chip) => {
+      const on = chip.dataset.vibe === vibe;
+      chip.classList.toggle("active", on);
+      chip.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+  function setVibe(next, announce = false) {
+    if (!VIBES.includes(next)) return;
+    vibe = next;
+    localStorage.setItem("ascii-vibe", vibe);
+    document.body.dataset.vibe = vibe;
+    syncVibeChips();
+    applyTheme();
+    if (announce) showToast(`Vibe: <b>${VIBE_LABELS[vibe]}</b>`, 1800);
+  }
+  function cycleVibe() {
+    const idx = (VIBES.indexOf(vibe) + 1) % VIBES.length;
+    setVibe(VIBES[idx], true);
+  }
+  vibeChips.forEach((chip) => chip.addEventListener("click", () => setVibe(chip.dataset.vibe, false)));
+  syncVibeChips();
+
+  if (hudTheme) hudTheme.addEventListener("click", () => {
+    theme = theme === "dark" ? "paper" : "dark";
+    localStorage.setItem("ascii-theme", theme);
+    applyTheme();
+  });
+  if (hudPicker) hudPicker.addEventListener("change", () => { loadFile(hudPicker.files[0]); hudPicker.value = ""; });
+
   function loadFile(file) {
     if (!file) return;
     if (isVideoFile(file)) {
@@ -1178,7 +1277,7 @@
       const url = URL.createObjectURL(file);
       loadVideo(url, { face: base.face || { x: 0.5, y: 0.45, w: 0.22, h: 0.28 }, wind: base.wind }, true);
       setShown(welcome, false);
-      showToast("Video loaded. <b>Space</b> play/pause · <b>B</b> background · <b>E</b> record · <b>K</b> code.", 6000);
+      showToast("Video loaded. <b>Space</b> play · <b>V</b> vibe · <b>E</b> rec · <b>K</b> code.", 5500);
       return;
     }
     if (isImageFile(file)) {
@@ -1187,7 +1286,7 @@
         const base = window.PORTRAIT_SETTINGS || {};
         loadPhoto(reader.result, { face: base.face || { x: 0.5, y: 0.42, w: 0.18, h: 0.28 }, wind: base.wind });
         setShown(welcome, false);
-        showToast("Photo loaded. Press <b>C</b> to calibrate eyes, or click <b>&lt;/&gt; Code</b> to export.", 7000);
+        showToast("Photo loaded. Try a <b>Vibe</b> above, press <b>C</b> for eyes, or click <b>Code</b>.", 6500);
       };
       reader.readAsDataURL(file);
       return;
@@ -1230,13 +1329,15 @@
   const vcRecord = document.getElementById("vc-record");
 
   function pokeControls() {
-    if (!vcBar || mode !== "video") return;
-    vcBar.classList.remove("is-idle");
+    if (mode !== "video") return;
+    if (vcBar) vcBar.classList.remove("is-idle");
+    if (topHud) topHud.classList.remove("is-idle");
     clearTimeout(idleTimer);
     if (video && !video.paused && !isSeeking && !isShown(codeModal) && !(recorder && recorder.state === "recording")) {
       idleTimer = setTimeout(() => {
         if (mode === "video" && video && !video.paused && !isSeeking && !isShown(codeModal) && !(recorder && recorder.state === "recording")) {
-          vcBar.classList.add("is-idle");
+          if (vcBar) vcBar.classList.add("is-idle");
+          if (topHud) topHud.classList.add("is-idle");
         }
       }, 2800);
     }
@@ -1251,7 +1352,11 @@
   function updateVideoButtons() {
     if (!video) return;
     if (vcPlay) vcPlay.textContent = video.paused ? "▶" : "❚❚";
-    if (vcMute) vcMute.textContent = video.muted ? "🔇" : "🔊";
+    if (vcMute) {
+      vcMute.innerHTML = video.muted ? SVG_MUTE : SVG_SOUND;
+      vcMute.setAttribute("aria-pressed", video.muted ? "true" : "false");
+      vcMute.classList.toggle("active", !video.muted);
+    }
     if (vcLoop) vcLoop.classList.toggle("active", video.loop);
     if (vcSpeed) vcSpeed.value = String(video.playbackRate);
     updateBgButton();
@@ -1369,12 +1474,12 @@
       }
       recChunks = [];
       recorder = null;
-      if (vcRecord) { vcRecord.classList.remove("recording"); vcRecord.textContent = "● Rec"; }
+      if (vcRecord) { vcRecord.classList.remove("recording"); vcRecord.innerHTML = `<span class="rec-dot"></span><span>Rec</span>`; }
       pokeControls();
     };
     recorder.start(250);
     if (video.paused) video.play().catch(() => {});
-    if (vcRecord) { vcRecord.classList.add("recording"); vcRecord.textContent = "■ Stop"; }
+    if (vcRecord) { vcRecord.classList.add("recording"); vcRecord.innerHTML = `<span class="rec-dot"></span><span>Stop</span>`; }
     pokeControls();
     showToast("Recording ASCII video… click <b>■ Stop</b> (or press <b>E</b>) to save WebM.");
   }
@@ -1685,7 +1790,7 @@ requestAnimationFrame(loop);
     }
     if (codeCaptureBtn) {
       codeCaptureBtn.classList.remove("capturing");
-      codeCaptureBtn.textContent = "● Capture clip code";
+      codeCaptureBtn.innerHTML = `<span class="rec-dot"></span><span>Capture clip code</span>`;
     }
     if (updateView && isShown(codeModal)) renderCodeModal();
   }
@@ -1699,7 +1804,7 @@ requestAnimationFrame(loop);
     if (video.paused) video.play().catch(() => {});
     if (codeCaptureBtn) {
       codeCaptureBtn.classList.add("capturing");
-      codeCaptureBtn.textContent = "■ Stop capture";
+      codeCaptureBtn.innerHTML = `<span class="rec-dot"></span><span>Stop capture</span>`;
     }
     const grab = () => {
       if (mode !== "video" || !video) { stopCodeCapture(false); return; }
@@ -1816,7 +1921,7 @@ requestAnimationFrame(loop);
   window.addEventListener("blur", () => { mouse.active = false; });
   window.addEventListener("pointerdown", (e) => {
     pokeControls();
-    if (e.target.closest && e.target.closest("#welcome, #toast pre, #video-controls, #photo-code-btn, #code-modal")) return;
+    if (e.target.closest && e.target.closest("#welcome, #toast pre, #video-controls, #top-hud, #photo-code-btn, #code-modal")) return;
     if (calib && calib.done) { calib = null; showToast(""); return; }
     if (calib) { calibClick(e.clientX, e.clientY); return; }
     setMouse(e.clientX, e.clientY);
@@ -1831,6 +1936,7 @@ requestAnimationFrame(loop);
     if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA")) return;
     pokeControls();
     if (k === "t") { theme = theme === "dark" ? "paper" : "dark"; localStorage.setItem("ascii-theme", theme); applyTheme(); }
+    if (k === "v") cycleVibe();
     if (k === "s") {
       const dpr = canvas.width / window.innerWidth;
       const out = document.createElement("canvas");
@@ -1861,8 +1967,10 @@ requestAnimationFrame(loop);
   let resizeTimer;
   window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(build, 150); });
 
+  const initThemeLbl = document.getElementById("hud-theme-label");
+  if (initThemeLbl) initThemeLbl.textContent = theme === "dark" ? "Dark" : "Paper";
   build();
   if (window.PORTRAIT_SRC) load(window.PORTRAIT_SRC);
-  else setShown(welcome, true);
+  else { setShown(welcome, true); setShown(aurora, true); }
   requestAnimationFrame(frame);
 })();
