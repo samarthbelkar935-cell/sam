@@ -7,21 +7,88 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <canvas id="portrait" aria-label="An animated portrait drawn with ASCII characters"></canvas>
+  <canvas id="portrait" aria-label="An animated portrait or video drawn with ASCII characters"></canvas>
 
-  <!-- Shown only when no photo is embedded yet -->
-  <div id="welcome" hidden>
+  <!-- Shown only when no photo or video is loaded yet -->
+  <div id="welcome" class="is-hidden" aria-hidden="true">
     <h1>sam.animation</h1>
-    <p>Turn any photo into a living, breathing portrait made of characters.<br />
-       Your photo stays on your computer: nothing is uploaded.</p>
-    <label class="button">Choose a photo<input id="picker" type="file" accept="image/*" hidden /></label>
-    <p class="small">or drop one anywhere on this page</p>
+    <p>Turn any photo or video into living ASCII art.<br />
+       Everything stays on your computer: nothing is uploaded.</p>
+    <div class="welcome-actions">
+      <label class="button">Choose a photo or video<input id="picker" type="file" accept="image/*,video/*" hidden /></label>
+    </div>
+    <p class="small">or drop a photo or video anywhere on this page</p>
   </div>
 
-  <div id="toast" hidden></div>
+  <!-- Shown while dragging a file over the window -->
+  <div id="drop-overlay" class="is-hidden" aria-hidden="true">
+    <div class="drop-box">Drop photo or video to load</div>
+  </div>
+
+  <!-- Subtle floating button in photo mode to grab ASCII / HTML / Live code -->
+  <button id="photo-code-btn" class="is-hidden" type="button" title="Get ASCII / HTML code (K)" aria-label="Get code">&lt;/&gt; Code</button>
+
+  <!-- Shown when a video is loaded -->
+  <div id="video-controls" class="is-hidden" aria-label="Video controls">
+    <button id="vc-play" type="button" title="Play / Pause (Space)" aria-label="Play or pause">❚❚</button>
+    <span id="vc-time">0:00 / 0:00</span>
+    <input id="vc-seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek video" />
+    <button id="vc-mute" type="button" title="Mute / Unmute (M)" aria-label="Mute or unmute">🔇</button>
+    <button id="vc-loop" type="button" title="Toggle loop" aria-label="Toggle loop" class="active">↺</button>
+    <select id="vc-speed" title="Playback speed" aria-label="Playback speed">
+      <option value="0.5">0.5×</option>
+      <option value="1" selected>1×</option>
+      <option value="1.5">1.5×</option>
+      <option value="2">2×</option>
+    </select>
+    <button id="vc-bg" type="button" title="Toggle background removal (B)" aria-label="Toggle background removal">BG: Full</button>
+    <button id="vc-record" type="button" title="Record ASCII video as WebM (E)" aria-label="Record ASCII video">● Rec</button>
+    <button id="vc-code" type="button" title="Get ASCII / HTML / Live code (K)" aria-label="Get code">&lt;/&gt; Code</button>
+    <label class="vc-open" title="Open another photo or video">Open<input id="vc-picker" type="file" accept="image/*,video/*" hidden /></label>
+  </div>
+
+  <!-- Export / Copy Code Modal -->
+  <div id="code-modal" class="is-hidden" role="dialog" aria-modal="true" aria-labelledby="code-modal-title">
+    <div class="code-card">
+      <div class="code-header">
+        <span id="code-modal-title">Export Code</span>
+        <div class="code-tabs" role="tablist">
+          <button type="button" class="code-tab active" data-tab="txt" role="tab" aria-selected="true">ASCII Text</button>
+          <button type="button" class="code-tab" data-tab="html" role="tab" aria-selected="false">Colored HTML</button>
+          <button type="button" class="code-tab" data-tab="live" role="tab" aria-selected="false">Live Code</button>
+        </div>
+        <button id="code-close" type="button" title="Close (Esc)" aria-label="Close">×</button>
+      </div>
+
+      <div id="code-video-options" class="code-options" hidden>
+        <button id="code-capture-btn" type="button">● Capture clip code</button>
+        <label class="code-opt"><input id="code-color" type="checkbox" checked /> Color</label>
+        <label class="code-opt">Width
+          <select id="code-cols">
+            <option value="64">64</option>
+            <option value="88" selected>88</option>
+            <option value="112">112</option>
+          </select>
+        </label>
+        <span id="code-capture-status"></span>
+      </div>
+
+      <textarea id="code-output" readonly spellcheck="false" aria-label="Generated code"></textarea>
+
+      <div class="code-footer">
+        <span id="code-meta"></span>
+        <div class="code-actions">
+          <button id="code-copy" type="button">Copy code</button>
+          <button id="code-download" type="button">Download</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="is-hidden" role="status" aria-live="polite"></div>
 
   <script src="portrait.js"></script>
-  <!-- Your own photo + settings (created by tools/embed-photo.js, never committed) -->
+  <!-- Your own photo/video + settings (created by tools/embed-photo.js, never committed) -->
   <script src="my-portrait.js" onerror="this.remove()"></script>
   <script src="sam.animation.js"></script>
 </body>

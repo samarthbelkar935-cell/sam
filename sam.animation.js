@@ -1,10 +1,11 @@
 /*
  * sam.animation
  * ---------------
- * Turns a photo into ASCII characters on a <canvas> and brings it to life in a
- * cinematic full-window scene: a camera pull-back reveal, breathing, swaying hair,
- * blinking eyes that follow your cursor, a drifting ASCII backdrop with a beam
- * of light, film grain, a soft spotlight under the cursor, and click ripples.
+ * Turns a photo or video into ASCII characters on a <canvas> and brings it to life
+ * in a cinematic full-window scene: a camera pull-back reveal, breathing, swaying
+ * hair, blinking eyes that follow your cursor (on photos or calibrated videos),
+ * a drifting ASCII backdrop with a beam of light, film grain, a soft spotlight
+ * under the cursor, click ripples, and live WebM export for videos.
  *
  * Plain JavaScript, no libraries, no build step. MIT licensed.
  */
@@ -19,25 +20,68 @@
   const FONT = "'Courier New', ui-monospace, Menlo, monospace";
   const CHAR_ASPECT = 0.6;             // monospace glyph width ÷ height
   const CHAR_SIZE = 9.5;               // character height in px: smaller = more detail
+  const VIDEO_MAX_CELLS = 16500;       // caps grid density in video mode for smooth playback
   const REVEAL_SECONDS = 3.4;
+  const VIDEO_REVEAL_SECONDS = 1.6;
   const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   const canvas = document.getElementById("portrait");
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { alpha: false });
 
   let settings = window.PORTRAIT_SETTINGS || {};
   let theme = localStorage.getItem("ascii-theme") || "dark"; // "dark" | "paper"
+  let mode = "none";       // "none" | "photo" | "video"
   let image = null;
-  let cells = [];        // every visible character of the portrait
-  let grid = [];         // grid[row][col] -> cell or null
+  let video = null;
+  let currentObjectUrl = null;
+  let videoCalibrated = false;
+  let bgMode = "auto";     // "auto" (remove white/transparent backdrop) | "none" (full frame)
+  let bgAutoDetected = false;
+  let lastVideoTime = -1;
+  let videoFrameDirty = false;
+  let rvfcHandle = 0;
+
+  let cells = [];          // every visible character of the portrait (photo) or pool (video)
+  let grid = [];           // grid[row][col] -> cell or null
   let eyes = [];
   let cols = 0, rows = 0, cellW = 0, cellH = 0, offsetX = 0, offsetY = 0;
   let stage = { x: 0, y: 0, w: 0, h: 0 };   // the scene area (the whole window)
   let bg = { cols: 0, rows: 0, w: 0, h: 0, skip: null };
   let mouseRadius = 180;
   let grain = null;
+  let cachedVig = null;
+  let cachedVigKey = "";
   let startTime = performance.now();
+  let lastFrameNow = startTime;
   let debug = false;
+  const colorCache = new Map();
+  let toastTimer = 0;
+  let idleTimer = 0;
+  let lastShownTime = "";
+  let lastSeekVal = -1;
+
+  // Smooth class-based visibility helper (replaces abrupt hidden toggles)
+  const setShown = (el, show) => {
+    if (!el) return;
+    el.classList.toggle("is-hidden", !show);
+    el.setAttribute("aria-hidden", show ? "false" : "true");
+  };
+  const isShown = (el) => Boolean(el && !el.classList.contains("is-hidden"));
+  const smoothStepRate = (rate, dt) => 1 - Math.exp(-rate * dt);
+
+  // Reusable offscreen buffer and typed arrays for fast per-frame video processing.
+  const off = document.createElement("canvas");
+  const octx = off.getContext("2d", { willReadFrequently: true });
+  let lumBuf = new Float32Array(0);
+  let satBuf = new Float32Array(0);
+  let bgMask = new Uint8Array(0);
+  let distBuf = new Float32Array(0);
+  let edgeFadeBuf = new Float32Array(0);
+  let bfsQueue = new Int32Array(0);
+  let fillStack = new Int32Array(0);
+  const hist = new Int32Array(256);
+  let toneLo = 0, toneHi = 1, toneInitialized = false;
+  let featherCells = 6;
 
   // Mouse: raw position, a smoothed position that glides after it, and a 0..1
   // "presence" that fades in and out so the effect never pops.
@@ -48,6 +92,11 @@
     x: Math.random(), y: Math.random(), s: 0.2 + Math.random() * 0.8, p: Math.random() * 6.28,
   }));
 
+  // Video recording state
+  let recorder = null;
+  let recChunks = [];
+  let isSeeking = false;
+
   // ---------- Helpers ----------
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
@@ -55,6 +104,27 @@
   const hash = (a, b, c = 0) => {
     const s = Math.sin(a * 127.1 + b * 311.7 + c * 74.7) * 43758.5453;
     return s - Math.floor(s);
+  };
+  const formatTime = (sec) => {
+    if (!Number.isFinite(sec) || sec < 0) return "0:00";
+    const s = Math.floor(sec);
+    const m = Math.floor(s / 60);
+    return `${m}:${String(s % 60).padStart(2, "0")}`;
+  };
+  const isVideoSrc = (src) =>
+    /^data:video\//i.test(src) || /\.(mp4|webm|mov|m4v|ogv|ogg)(\?|#|$)/i.test(src);
+  const isVideoFile = (file) =>
+    Boolean(file && (file.type.startsWith("video/") || /\.(mp4|webm|mov|m4v|ogv|ogg)$/i.test(file.name || "")));
+  const isImageFile = (file) =>
+    Boolean(file && (file.type.startsWith("image/") || /\.(jpe?g|png|gif|webp|avif|bmp|svg)$/i.test(file.name || "")));
+
+  const getSource = () => (mode === "video" ? video : mode === "photo" ? image : null);
+  const getSourceSize = () => {
+    if (mode === "video" && video && video.videoWidth > 0 && video.videoHeight > 0) {
+      return { w: video.videoWidth, h: video.videoHeight };
+    }
+    if (mode === "photo" && image) return { w: image.width, h: image.height };
+    return null;
   };
 
   // Is point (x, y) inside the polygon [[x, y], ...]?
@@ -67,7 +137,180 @@
     return inside;
   };
 
-  // ---------- Layout: the portrait framed inside the window ----------
+  function ensureBuffers(count) {
+    if (lumBuf.length < count) {
+      lumBuf = new Float32Array(count);
+      bgMask = new Uint8Array(count);
+      distBuf = new Float32Array(count);
+      edgeFadeBuf = new Float32Array(count);
+      bfsQueue = new Int32Array(count);
+      fillStack = new Int32Array(count * 2);
+    }
+    const satSize = (rows + 1) * (cols + 1);
+    if (satBuf.length < satSize) satBuf = new Float32Array(satSize);
+  }
+
+  function makeGrain() {
+    grain = document.createElement("canvas");
+    grain.width = grain.height = 160;
+    const g = grain.getContext("2d");
+    const img = g.createImageData(160, 160);
+    for (let i = 0; i < img.data.length; i += 4) {
+      const v = Math.random() * 255;
+      img.data[i] = img.data[i + 1] = img.data[i + 2] = v;
+      img.data[i + 3] = 255;
+    }
+    g.putImageData(img, 0, 0);
+    grain = ctx.createPattern(grain, "repeat");
+  }
+
+  // Convert luminance + RGB into the cell's character & display color for the active theme.
+  function styleCell(cell) {
+    const { lum, R, G, B } = cell;
+    const dark = theme === "dark";
+    const n = clamp(((dark ? lum : 1 - lum) - 0.04) / 0.92, 0, 1);
+    const ink = (0.2 + 0.8 * Math.pow(n, 0.85)) * (0.45 + 0.55 * cell.fade);
+    cell.ink = ink;
+    cell.ch = cell.wisp || RAMP[clamp(Math.round(ink * (RAMP.length - 1)), 0, RAMP.length - 1)];
+
+    const grey = (R + G + B) / 3, sat = 1.35;
+    let r = grey + (R - grey) * sat, g = grey + (G - grey) * sat, b = grey + (B - grey) * sat;
+    const m = Math.max(r, g, b, 1);
+    const value = dark ? 120 + ink * 135 : 110 - ink * 100;
+    r = clamp((r / m) * value, 0, 255) | 0;
+    g = clamp((g / m) * value, 0, 255) | 0;
+    b = clamp((b / m) * value, 0, 255) | 0;
+    const key = ((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2);
+    let col = colorCache.get(key);
+    if (!col) {
+      col = `rgb(${r & 252},${g & 252},${b & 252})`;
+      if (colorCache.size < 8192) colorCache.set(key, col);
+    }
+    cell.color = col;
+  }
+
+  // Compute summed-area table over lumBuf for O(1) localMean queries.
+  function buildSat() {
+    const sw = cols + 1;
+    satBuf.fill(0, 0, (rows + 1) * sw);
+    for (let r = 0; r < rows; r++) {
+      let rowSum = 0;
+      const rOff = r * cols;
+      const curRow = (r + 1) * sw;
+      const prevRow = r * sw;
+      for (let c = 0; c < cols; c++) {
+        rowSum += lumBuf[rOff + c];
+        satBuf[curRow + c + 1] = satBuf[prevRow + c + 1] + rowSum;
+      }
+    }
+  }
+
+  function localMeanSat(c, r) {
+    const sw = cols + 1;
+    const x0 = Math.max(0, c - 4), x1 = Math.min(cols - 1, c + 4);
+    const y0 = Math.max(0, r - 2), y1 = Math.min(rows - 1, r + 2);
+    const sum =
+      satBuf[(y1 + 1) * sw + (x1 + 1)] -
+      satBuf[y0 * sw + (x1 + 1)] -
+      satBuf[(y1 + 1) * sw + x0] +
+      satBuf[y0 * sw + x0];
+    return sum / ((x1 - x0 + 1) * (y1 - y0 + 1));
+  }
+
+  // Flood-fill transparent or near-white backdrop pixels connected to the border.
+  function computeBgMask(px) {
+    const total = cols * rows;
+    bgMask.fill(0, 0, total);
+    const isBackdrop = (idx) => {
+      const j = idx * 4;
+      if (px[j + 3] < 200) return true;
+      const r = px[j], g = px[j + 1], b = px[j + 2];
+      const maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+      const minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+      return lumBuf[idx] > 0.8 && maxC - minC < 30;
+    };
+    let sp = 0;
+    for (let c = 0; c < cols; c++) {
+      fillStack[sp++] = c;
+      fillStack[sp++] = (rows - 1) * cols + c;
+    }
+    for (let r = 1; r < rows - 1; r++) {
+      fillStack[sp++] = r * cols;
+      fillStack[sp++] = r * cols + (cols - 1);
+    }
+    while (sp > 0) {
+      const idx = fillStack[--sp];
+      if (bgMask[idx] || !isBackdrop(idx)) continue;
+      bgMask[idx] = 1;
+      const c = idx % cols, r = (idx / cols) | 0;
+      if (c > 0 && !bgMask[idx - 1]) fillStack[sp++] = idx - 1;
+      if (c < cols - 1 && !bgMask[idx + 1]) fillStack[sp++] = idx + 1;
+      if (r > 0 && !bgMask[idx - cols]) fillStack[sp++] = idx - cols;
+      if (r < rows - 1 && !bgMask[idx + cols]) fillStack[sp++] = idx + cols;
+    }
+  }
+
+  function detectVideoBorderIsBackdrop(px) {
+    let total = 0, bgHits = 0;
+    const check = (idx) => {
+      total++;
+      const j = idx * 4;
+      if (px[j + 3] < 200) { bgHits++; return; }
+      const r = px[j], g = px[j + 1], b = px[j + 2];
+      const maxC = Math.max(r, g, b), minC = Math.min(r, g, b);
+      if (lumBuf[idx] > 0.8 && maxC - minC < 30) bgHits++;
+    };
+    for (let c = 0; c < cols; c++) { check(c); check((rows - 1) * cols + c); }
+    for (let r = 1; r < rows - 1; r++) { check(r * cols); check(r * cols + cols - 1); }
+    return total > 0 && bgHits / total > 0.65;
+  }
+
+  // BFS distance from background/border for soft feathering.
+  function computeFeatherDist(useBgMask) {
+    const total = cols * rows;
+    if (!useBgMask) return;
+    distBuf.fill(featherCells, 0, total);
+    let qHead = 0, qTail = 0;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const i = r * cols + c;
+        if (bgMask[i]) { distBuf[i] = 0; bfsQueue[qTail++] = i; }
+        else {
+          const edge = Math.min(c + 1, cols - c, r + 1, rows - r);
+          if (edge < featherCells) { distBuf[i] = edge; bfsQueue[qTail++] = i; }
+        }
+      }
+    }
+    while (qHead < qTail) {
+      const i = bfsQueue[qHead++];
+      const d = distBuf[i] + 1;
+      if (d >= featherCells) continue;
+      const c = i % cols, r = (i / cols) | 0;
+      if (c > 0 && distBuf[i - 1] > d) { distBuf[i - 1] = d; bfsQueue[qTail++] = i - 1; }
+      if (c < cols - 1 && distBuf[i + 1] > d) { distBuf[i + 1] = d; bfsQueue[qTail++] = i + 1; }
+      if (r > 0 && distBuf[i - cols] > d) { distBuf[i - cols] = d; bfsQueue[qTail++] = i - cols; }
+      if (r < rows - 1 && distBuf[i + cols] > d) { distBuf[i + cols] = d; bfsQueue[qTail++] = i + cols; }
+    }
+  }
+
+  function updateBackdropSkip() {
+    if (!bg.cols || !bg.rows) return;
+    if (!bg.skip || bg.skip.length !== bg.cols * bg.rows) {
+      bg.skip = new Uint8Array(bg.cols * bg.rows);
+    } else {
+      bg.skip.fill(0);
+    }
+    for (let r = 0; r < bg.rows; r++) {
+      for (let c = 0; c < bg.cols; c++) {
+        const gc = Math.floor((stage.x + (c + 0.5) * bg.w - offsetX) / cellW);
+        const gr = Math.floor((stage.y + (r + 0.5) * bg.h - offsetY) / cellH);
+        const cell = grid[gr]?.[gc];
+        if (cell && cell.visible !== false) bg.skip[r * bg.cols + c] = 1;
+      }
+    }
+  }
+
+  // ---------- Layout: the portrait/video framed inside the window ----------
   function build() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const W = window.innerWidth, H = window.innerHeight;
@@ -75,70 +318,97 @@
     canvas.style.width = W + "px"; canvas.style.height = H + "px";
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     stage = { x: 0, y: 0, w: W, h: H };
-    if (!image) return;
 
-    // The scene fills the whole window: no bars or frame, the backdrop runs edge to edge.
-    stage = { x: 0, y: 0, w: W, h: H };
+    const size = getSourceSize();
+    if (!size) return;
 
-    // Portrait fills the frame height and runs off the bottom edge, like a film close-up.
-    const imgAspect = image.width / image.height;
-    const portraitH = W >= H ? stage.h * (imgAspect > 1 ? 1.0 : 1.1) : Math.min(stage.h * 0.9, (stage.w * 0.96) / imgAspect);
-    rows = clamp(Math.round(portraitH / CHAR_SIZE), 40, 130);   // chunky but detailed characters
-    cols = Math.round((rows * imgAspect) / CHAR_ASPECT);
-    cellH = portraitH / rows; cellW = cellH * CHAR_ASPECT;
+    const imgAspect = size.w / size.h;
+    const isVideo = mode === "video";
+    let portraitH;
+    if (isVideo) {
+      // Fit video cleanly inside the viewport (leaving room below for controls bar).
+      const availH = Math.max(200, stage.h - 24);
+      portraitH = Math.min(availH * 0.94, (stage.w * 0.96) / imgAspect);
+      rows = clamp(Math.round(portraitH / CHAR_SIZE), 32, 110);
+      cols = Math.round((rows * imgAspect) / CHAR_ASPECT);
+      if (rows * cols > VIDEO_MAX_CELLS) {
+        const scale = Math.sqrt(VIDEO_MAX_CELLS / (rows * cols));
+        rows = Math.max(28, Math.round(rows * scale));
+        cols = Math.max(40, Math.round((rows * imgAspect) / CHAR_ASPECT));
+      }
+    } else {
+      portraitH = W >= H
+        ? Math.min(stage.h * (imgAspect > 1 ? 1.0 : 1.1), (stage.w * 0.98) / imgAspect)
+        : Math.min(stage.h * 0.9, (stage.w * 0.96) / imgAspect);
+      rows = clamp(Math.round(portraitH / CHAR_SIZE), 40, 130);
+      cols = Math.round((rows * imgAspect) / CHAR_ASPECT);
+    }
+
+    cellH = portraitH / rows;
+    cellW = cellH * CHAR_ASPECT;
     offsetX = stage.x + (stage.w - cols * cellW) / 2;
-    offsetY = W >= H ? stage.y + stage.h * 0.04 : stage.y + (stage.h - rows * cellH) / 2;
+    offsetY = isVideo
+      ? stage.y + (stage.h - rows * cellH) / 2 - 12
+      : (W >= H ? stage.y + stage.h * 0.04 : stage.y + (stage.h - rows * cellH) / 2);
     mouseRadius = Math.max(100, stage.h * 0.16);
 
-    // Shrink the photo to one pixel per character and read the pixels.
-    const off = document.createElement("canvas");
-    off.width = cols; off.height = rows;
-    const octx = off.getContext("2d", { willReadFrequently: true });
-    octx.imageSmoothingQuality = "high";
+    off.width = cols;
+    off.height = rows;
+    octx.imageSmoothingQuality = isVideo ? "medium" : "high";
+
+    ensureBuffers(cols * rows);
+    featherCells = Math.max(2, Math.round((isVideo ? 36 : 60) / cellH));
+
+    // Precompute edge fade for full-frame video mode.
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const edge = Math.min(c + 1, cols - c, r + 1, rows - r);
+        edgeFadeBuf[r * cols + c] = smooth(0, featherCells, edge);
+      }
+    }
+
+    // Backdrop grid dimensions
+    bg.h = cellH * 2;
+    bg.w = bg.h * CHAR_ASPECT;
+    bg.cols = Math.ceil(stage.w / bg.w);
+    bg.rows = Math.ceil(stage.h / bg.h);
+
+    if (isVideo) {
+      buildVideoPool();
+      toneInitialized = false;
+      lastVideoTime = -1;
+      videoFrameDirty = true;
+      processVideoFrame(true);
+      if (!grain) makeGrain();
+    } else {
+      buildPhoto();
+    }
+  }
+
+  function buildPhoto() {
+    octx.clearRect(0, 0, cols, rows);
     octx.drawImage(image, 0, 0, cols, rows);
     const px = octx.getImageData(0, 0, cols, rows).data;
-    const lumAt = (c, r) => {
-      const j = (clamp(r, 0, rows - 1) * cols + clamp(c, 0, cols - 1)) * 4;
-      return (0.299 * px[j] + 0.587 * px[j + 1] + 0.114 * px[j + 2]) / 255;
-    };
-    const localMean = (c, r) => {
-      let sum = 0, n = 0;
-      for (let y = r - 2; y <= r + 2; y++) for (let x = c - 4; x <= c + 4; x++) { sum += lumAt(x, y); n++; }
-      return sum / n;
-    };
-
-    // Background = transparent pixels, plus near-white pixels connected to the
-    // photo's border (flood fill), so plain white backdrops disappear too.
-    const isBackdrop = (c, r) => {
-      const j = (r * cols + c) * 4;
-      if (px[j + 3] < 200) return true;
-      const sat = Math.max(px[j], px[j + 1], px[j + 2]) - Math.min(px[j], px[j + 1], px[j + 2]);
-      return lumAt(c, r) > 0.8 && sat < 30;
-    };
-    const bgMask = new Uint8Array(cols * rows);
-    const stack = [];
-    for (let c = 0; c < cols; c++) stack.push(c, 0, c, rows - 1);
-    for (let r = 0; r < rows; r++) stack.push(0, r, cols - 1, r);
-    while (stack.length) {
-      const r = stack.pop(), c = stack.pop();
-      if (c < 0 || r < 0 || c >= cols || r >= rows || bgMask[r * cols + c] || !isBackdrop(c, r)) continue;
-      bgMask[r * cols + c] = 1;
-      stack.push(c + 1, r, c - 1, r, c, r + 1, c, r - 1);
+    const total = cols * rows;
+    for (let i = 0; i < total; i++) {
+      const j = i * 4;
+      lumBuf[i] = (0.299 * px[j] + 0.587 * px[j + 1] + 0.114 * px[j + 2]) / 255;
     }
+    buildSat();
+    computeBgMask(px);
     const bgAt = (c, r) => c < 0 || r < 0 || c >= cols || r >= rows ? r < rows : bgMask[r * cols + c];
 
     const hand = settings.hand && settings.hand.length > 2 ? settings.hand : null;
     const fingers = (settings.fingers || []).map((line) => line.map(([x, y]) => [x * cols, y * rows]));
-    // Distance from cell (c, r) to a finger line, plus position along it (0..1).
     const distToLine = (c, r, pts) => {
-      let best = 1e9, bestU = 0, total = 0, run = 0;
-      for (let i = 1; i < pts.length; i++) total += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+      let best = 1e9, bestU = 0, totalLen = 0, run = 0;
+      for (let i = 1; i < pts.length; i++) totalLen += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
       for (let i = 1; i < pts.length; i++) {
         const [ax, ay] = pts[i - 1], [bx, by] = pts[i];
         const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy, len = Math.sqrt(len2);
         const k = clamp(((c - ax) * dx + (r - ay) * dy) / len2, 0, 1);
         const d = Math.hypot((ax + dx * k - c) * CHAR_ASPECT, ay + dy * k - r);
-        if (d < best) { best = d; bestU = (run + k * len) / total; }
+        if (d < best) { best = d; bestU = (run + k * len) / totalLen; }
         run += len;
       }
       return [best, bestU];
@@ -146,97 +416,63 @@
 
     const face = settings.face || { x: 0.5, y: 0.35, w: 0.22, h: 0.28 };
     const fcx = face.x * cols, fcy = face.y * rows;
-    cells = []; grid = Array.from({ length: rows }, () => new Array(cols).fill(null));
+    cells = [];
+    grid = Array.from({ length: rows }, () => new Array(cols).fill(null));
 
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
-        const i = (r * cols + c) * 4;
-        // Skip the background, and trim one cell off its edge to remove halos.
+        const idx = r * cols + c;
+        const i = idx * 4;
         if (bgAt(c, r) || bgAt(c - 1, r) || bgAt(c + 1, r) || bgAt(c, r - 1) || bgAt(c, r + 1)) continue;
         const R = px[i], G = px[i + 1], B = px[i + 2];
-        // Brightness, with local contrast boosted so hair strands and features pop.
-        const base = lumAt(c, r);
-        const detail = base - localMean(c, r);
+        const base = lumBuf[idx];
+        const detail = base - localMeanSat(c, r);
         const inHand = hand && pointInPoly(c / cols, r / rows, hand);
         const lum = clamp(base + detail * 1.6, 0, 1);
 
-        const cell = { c, r, R, G, B, lum };
-        // Face oval distance (1 = on the edge). Hair = darker cells outside the face.
+        const cell = { c, r, R, G, B, lum, visible: true };
         const fd = Math.hypot((c - fcx) / (face.w * cols), (r - fcy) / (face.h * rows));
         const onBody = (settings.body || []).some((poly) => pointInPoly(c / cols, r / rows, poly));
         cell.hair = fd > 1 && lum < 0.33 && !onBody ? clamp((fd - 1) * 1.4, 0, 1) * smooth(fcy - face.h * rows, rows * 0.7, r) : 0;
-        cell.body = r / rows;   // 0 at the top → 1 at the bottom (used for breathing)
-        // Reveal from the face outwards, with a little randomness.
+        cell.body = r / rows;
         cell.delay = 0.4 + clamp(fd / 3.2, 0, 1) * (REVEAL_SECONDS - 1.2) + hash(c, r) * 0.6;
         cell.seed = hash(r, c, 7);
         if (inHand && fingers.length) {
-          // Find the nearest finger line (distance in character heights) and how far along it we are.
           let d1 = 1e9, d2 = 1e9, best = -1, along = 0;
           fingers.forEach((line, fi) => {
             const [d, u] = distToLine(c, r, line);
             if (d < d1) { d2 = d1; d1 = d; best = fi; along = u; } else if (d < d2) d2 = d;
           });
           if (d1 < 2.2) {
-            cell.finger = best;                 // which finger (0 = index)
-            cell.along = along;                 // 0 at the knuckle → 1 at the tip
-            cell.crease = d2 - d1 < 0.6;        // halfway between two fingers = the gap
-            cell.core = d1 < 0.7;               // the middle of the finger
+            cell.finger = best;
+            cell.along = along;
+            cell.crease = d2 - d1 < 0.6;
+            cell.core = d1 < 0.7;
           }
         }
         if (cell.hair) {
-          // Split hair into thin strands that follow the hair's gentle curve.
-          // Every strand gets its own speed, swing and timing so they move independently.
           const strand = Math.floor((c + Math.sin(r * 0.08) * 2.5) / 1.5);
           cell.sPhase = hash(strand, 1) * 6.283;
           cell.sSpeed = 0.6 + hash(strand, 2) * 0.8;
-          // Only some strands catch the wind: about 1 in 4, plus loose strands at the outer
-          // edge on the windward side. The rest stay almost still, like real hair.
-          // (worked out below, once we know which cells are at the edge)
           cell.strand = strand;
-          cell.windSide = smooth(face.x - 0.05, face.x + 0.3, c / cols);   // 0 = sheltered side
+          cell.windSide = smooth(face.x - 0.05, face.x + 0.3, c / cols);
         }
         cells.push(cell);
         grid[r][c] = cell;
       }
     }
 
-    // Backdrop grid: bigger, faint characters. Skip spots hidden behind the portrait.
-    bg.h = cellH * 2; bg.w = bg.h * CHAR_ASPECT;
-    bg.cols = Math.ceil(stage.w / bg.w); bg.rows = Math.ceil(stage.h / bg.h);
-    bg.skip = new Uint8Array(bg.cols * bg.rows);
-    for (let r = 0; r < bg.rows; r++) for (let c = 0; c < bg.cols; c++) {
-      const gc = Math.floor((stage.x + (c + 0.5) * bg.w - offsetX) / cellW);
-      const gr = Math.floor((stage.y + (r + 0.5) * bg.h - offsetY) / cellH);
-      if (grid[gr] && grid[gr][gc]) bg.skip[r * bg.cols + c] = 1;
-    }
+    updateBackdropSkip();
 
-    // Stretch the tones so the darkest 3% and brightest 3% use the full ramp.
-    const sorted = cells.map((k) => k.lum).sort((a, b) => a - b);
-    const lo = sorted[Math.floor(sorted.length * 0.03)] || 0, hi = sorted[Math.floor(sorted.length * 0.97)] || 1;
+    // Stretch tones using a fast 256-bin histogram (3rd to 97th percentile).
+    hist.fill(0);
+    for (const k of cells) hist[clamp(Math.round(k.lum * 255), 0, 255)]++;
+    const [lo, hi] = histPercentiles(cells.length);
     for (const k of cells) if (!k.hand) k.lum = clamp((k.lum - lo) / (hi - lo || 1), 0, 1);
 
-    // Feather: how many cells each character is from the background (or the photo's edge).
-    // Characters near the edge fade out, so the portrait melts into the backdrop.
-    const FEATHER = Math.round(60 / cellH);   // ~60px soft edge, whatever the character size
-    const dist = new Float32Array(cols * rows).fill(FEATHER);
-    const queue = [];
-    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
-      const i = r * cols + c;
-      if (bgMask[i]) { dist[i] = 0; queue.push(i); }
-      else {
-        const edge = Math.min(c + 1, cols - c, r + 1, rows - r);   // distance to the photo's border
-        if (edge < FEATHER) { dist[i] = edge; queue.push(i); }
-      }
-    }
-    for (let q = 0; q < queue.length; q++) {
-      const i = queue[q], c = i % cols, r = (i / cols) | 0, d = dist[i] + 1;
-      if (d >= FEATHER) continue;
-      for (const j of [c > 0 ? i - 1 : -1, c < cols - 1 ? i + 1 : -1, r > 0 ? i - cols : -1, r < rows - 1 ? i + cols : -1]) {
-        if (j >= 0 && dist[j] > d) { dist[j] = d; queue.push(j); }
-      }
-    }
+    computeFeatherDist(true);
     for (const k of cells) {
-      const f = smooth(0, FEATHER, dist[k.r * cols + k.c]);
+      const f = smooth(0, featherCells, distBuf[k.r * cols + k.c]);
       k.fade = f;
       if (k.hair) {
         const loose = f < 0.9;
@@ -250,10 +486,149 @@
     buildEyes();
   }
 
-  // Flyaway hairs: thin strands that reach out over the photo's white background.
-  // They are only a pixel or two wide, so we look at the photo in finer detail (4×4 samples
-  // per character), measure how much of each background spot is covered by dark hair, and
-  // work out which way the strand runs so it can be drawn as - / | \ .
+  function histPercentiles(count) {
+    if (count <= 0) return [0, 1];
+    const loTarget = Math.floor(count * 0.03);
+    const hiTarget = Math.floor(count * 0.97);
+    let acc = 0, lo = 0, hi = 255, gotLo = false;
+    for (let i = 0; i < 256; i++) {
+      acc += hist[i];
+      if (!gotLo && acc >= loTarget) { lo = i; gotLo = true; }
+      if (acc >= hiTarget) { hi = i; break; }
+    }
+    return [lo / 255, hi / 255];
+  }
+
+  function buildVideoPool() {
+    const face = settings.face || { x: 0.5, y: 0.45, w: 0.22, h: 0.28 };
+    const fcx = face.x * cols, fcy = face.y * rows;
+    const cx = cols * 0.5, cy = rows * 0.5;
+    cells = [];
+    grid = Array.from({ length: rows }, () => new Array(cols).fill(null));
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const fd = Math.hypot((c - fcx) / (face.w * cols), (r - fcy) / (face.h * rows));
+        const cd = Math.hypot((c - cx) / (cols * 0.5), (r - cy) / (rows * 0.5));
+        const strand = Math.floor((c + Math.sin(r * 0.08) * 2.5) / 1.5);
+        const windSide = smooth(face.x - 0.05, face.x + 0.3, c / cols);
+        const cell = {
+          c, r, R: 0, G: 0, B: 0, lum: 0, fade: 1, ink: 0, ch: " ", color: "#000",
+          visible: false,
+          body: r / rows,
+          fd,
+          onBody: (settings.body || []).some((poly) => pointInPoly(c / cols, r / rows, poly)),
+          hair: 0,
+          strand,
+          sPhase: hash(strand, 1) * 6.283,
+          sSpeed: 0.6 + hash(strand, 2) * 0.8,
+          sAmp: 0,
+          windSide,
+          delay: 0.15 + clamp((videoCalibrated ? fd / 3.2 : cd / 1.4), 0, 1) * (VIDEO_REVEAL_SECONDS - 0.45) + hash(c, r) * 0.3,
+          seed: hash(r, c, 7),
+        };
+        cells.push(cell);
+        grid[r][c] = cell;
+      }
+    }
+    buildEyes();
+    updateBackdropSkip();
+  }
+
+  function processVideoFrame(force = false) {
+    if (mode !== "video" || !video || video.readyState < 2 || video.videoWidth === 0 || !cells.length) return;
+    if (!force && !videoFrameDirty && video.currentTime === lastVideoTime) return;
+    lastVideoTime = video.currentTime;
+    videoFrameDirty = false;
+
+    octx.clearRect(0, 0, cols, rows);
+    octx.drawImage(video, 0, 0, cols, rows);
+    const px = octx.getImageData(0, 0, cols, rows).data;
+    const total = cols * rows;
+
+    for (let i = 0; i < total; i++) {
+      const j = i * 4;
+      lumBuf[i] = (0.299 * px[j] + 0.587 * px[j + 1] + 0.114 * px[j + 2]) / 255;
+    }
+
+    if (!bgAutoDetected) {
+      bgAutoDetected = true;
+      bgMode = detectVideoBorderIsBackdrop(px) ? "auto" : "none";
+      updateBgButton();
+    }
+
+    const useCutout = bgMode === "auto";
+    if (useCutout) {
+      computeBgMask(px);
+      computeFeatherDist(true);
+    }
+    buildSat();
+    hist.fill(0);
+
+    const bgAt = (c, r) => c < 0 || r < 0 || c >= cols || r >= rows ? r < rows : bgMask[r * cols + c];
+    let visibleCount = 0;
+
+    for (let r = 0; r < rows; r++) {
+      const rOff = r * cols;
+      for (let c = 0; c < cols; c++) {
+        const idx = rOff + c;
+        const cell = cells[idx];
+        if (useCutout && (bgAt(c, r) || bgAt(c - 1, r) || bgAt(c + 1, r) || bgAt(c, r - 1) || bgAt(c, r + 1))) {
+          cell.visible = false;
+          continue;
+        }
+        const j = idx * 4;
+        const base = lumBuf[idx];
+        const detail = base - localMeanSat(c, r);
+        const lum = clamp(base + detail * 1.4, 0, 1);
+        cell.visible = true;
+        cell.R = px[j];
+        cell.G = px[j + 1];
+        cell.B = px[j + 2];
+        cell.lum = lum;
+        cell.fade = useCutout ? smooth(0, featherCells, distBuf[idx]) : edgeFadeBuf[idx];
+        hist[clamp(Math.round(lum * 255), 0, 255)]++;
+        visibleCount++;
+      }
+    }
+
+    const [lo, hi] = histPercentiles(visibleCount);
+    if (!toneInitialized) {
+      toneLo = lo;
+      toneHi = hi;
+      toneInitialized = true;
+    } else {
+      toneLo += (lo - toneLo) * 0.18;
+      toneHi += (hi - toneHi) * 0.18;
+    }
+    const span = Math.max(0.18, toneHi - toneLo);
+    const face = settings.face || { x: 0.5, y: 0.45, w: 0.22, h: 0.28 };
+    const fcy = face.y * rows;
+
+    for (let i = 0; i < total; i++) {
+      const cell = cells[i];
+      if (!cell.visible) continue;
+      cell.lum = clamp((cell.lum - toneLo) / span, 0, 1);
+      if (videoCalibrated) {
+        const h = cell.fd > 1 && cell.lum < 0.33 && !cell.onBody
+          ? clamp((cell.fd - 1) * 1.4, 0, 1) * smooth(fcy - face.h * rows, rows * 0.7, cell.r)
+          : 0;
+        cell.hair = h;
+        if (h) {
+          const loose = cell.fade < 0.9;
+          const active = hash(cell.strand, 4) > 0.75 || (loose && hash(cell.strand, 5) > 0.4);
+          cell.sAmp = active ? (0.6 + hash(cell.strand, 3) * 0.9) * (0.3 + 0.7 * cell.windSide) : 0.08;
+        }
+      } else {
+        cell.hair = 0;
+      }
+      styleCell(cell);
+    }
+
+    if (useCutout) updateBackdropSkip();
+    else if (force) updateBackdropSkip();
+  }
+
+  // Flyaway hairs (photo mode): thin strands that reach out over the white background.
   function addFlyaways() {
     const SUB = 4, w = cols * SUB, h = rows * SUB;
     const hi = document.createElement("canvas");
@@ -270,43 +645,46 @@
     const face = settings.face || { x: 0.5 };
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
-        if (grid[r][c]) continue;   // already a normal character
-        // Skip spots touching the hair's solid edge, otherwise the edge itself would be traced
-        // as an outline. Real flyaways reach further out than that.
+        if (grid[r][c]) continue;
         let touching = false;
-        for (let y = r - 1; y <= r + 1 && !touching; y++) for (let x = c - 1; x <= c + 1; x++) if (grid[y]?.[x]) { touching = true; break; }
+        for (let y = r - 1; y <= r + 1 && !touching; y++) {
+          for (let x = c - 1; x <= c + 1; x++) {
+            if (grid[y]?.[x]) { touching = true; break; }
+          }
+        }
         if (touching) continue;
-        // How much of this spot is hair, and the average hair colour.
         let n = 0, R = 0, G = 0, B = 0;
-        for (let y = r * SUB; y < (r + 1) * SUB; y++) for (let x = c * SUB; x < (c + 1) * SUB; x++) {
-          const i = y * w + x;
-          if (dark[i]) { n++; R += d[i * 4]; G += d[i * 4 + 1]; B += d[i * 4 + 2]; }
+        for (let y = r * SUB; y < (r + 1) * SUB; y++) {
+          for (let x = c * SUB; x < (c + 1) * SUB; x++) {
+            const i = y * w + x;
+            if (dark[i]) { n++; R += d[i * 4]; G += d[i * 4 + 1]; B += d[i * 4 + 2]; }
+          }
         }
         const cover = n / (SUB * SUB);
-        if (cover < 0.06 || cover > 0.55) continue;   // thin strands only, not solid hair
-        // Direction of the strand: spread of dark samples in a 3×3-character window.
+        if (cover < 0.06 || cover > 0.55) continue;
         let m = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
-        for (let y = (r - 1) * SUB; y < (r + 2) * SUB; y++) for (let x = (c - 1) * SUB; x < (c + 2) * SUB; x++) {
-          if (x < 0 || y < 0 || x >= w || y >= h || !dark[y * w + x]) continue;
-          const X = x * CHAR_ASPECT, Y = y;   // undo the narrow character shape
-          m++; sx += X; sy += Y; sxx += X * X; syy += Y * Y; sxy += X * Y;
+        for (let y = (r - 1) * SUB; y < (r + 2) * SUB; y++) {
+          for (let x = (c - 1) * SUB; x < (c + 2) * SUB; x++) {
+            if (x < 0 || y < 0 || x >= w || y >= h || !dark[y * w + x]) continue;
+            const X = x * CHAR_ASPECT, Y = y;
+            m++; sx += X; sy += Y; sxx += X * X; syy += Y * Y; sxy += X * Y;
+          }
         }
         const mx = sx / m, my = sy / m;
         const cxx = sxx / m - mx * mx, cyy = syy / m - my * my, cxy = sxy / m - mx * my;
-        const angle = 0.5 * Math.atan2(2 * cxy, cxx - cyy);           // strand direction
+        const angle = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
         const spread = Math.sqrt((cxx - cyy) ** 2 + 4 * cxy * cxy) / (cxx + cyy + 1e-6);
         let ch = "~";
         if (spread > 0.35) {
-          const a = ((angle % Math.PI) + Math.PI) % Math.PI;          // 0..π, y points down
+          const a = ((angle % Math.PI) + Math.PI) % Math.PI;
           ch = a < Math.PI / 8 || a > (7 * Math.PI) / 8 ? "-" : a < (3 * Math.PI) / 8 ? "\\" : a < (5 * Math.PI) / 8 ? "|" : "/";
         }
         const strand = Math.floor((c + Math.sin(r * 0.08) * 2.5) / 1.5);
         cells.push({
-          c, r, R: R / n, G: G / n, B: B / n, lum: 0.3, wisp: ch,
-          fade: clamp(cover * 2.2, 0.25, 0.85),          // thin strands are faint
+          c, r, R: R / n, G: G / n, B: B / n, lum: 0.3, wisp: ch, visible: true,
+          fade: clamp(cover * 2.2, 0.25, 0.85),
           hair: 1, strand, body: r / rows,
           sPhase: hash(strand, 1) * 6.283, sSpeed: 0.6 + hash(strand, 2) * 0.8,
-          // Flyaways always catch the wind, more on the windward side.
           sAmp: (0.7 + hash(strand, 3) * 0.8) * (0.4 + 0.6 * smooth(face.x - 0.05, face.x + 0.3, c / cols)),
           delay: 0.4 + (REVEAL_SECONDS - 1.2) + hash(c, r) * 0.6, seed: hash(r, c, 7),
         });
@@ -318,33 +696,10 @@
   function applyTheme() {
     document.body.dataset.theme = theme;
     for (const cell of cells) {
-      const { lum, R, G, B } = cell;
-      // High contrast: shadows thin out, skin and highlights become bright solid glyphs.
-      const n = clamp(((theme === "dark" ? lum : 1 - lum) - 0.04) / 0.92, 0, 1);
-      // Dark hair still gets light strokes; edge characters get lighter so the outline dissolves.
-      const ink = (0.2 + 0.8 * Math.pow(n, 0.85)) * (0.45 + 0.55 * cell.fade);
-      cell.ink = ink;
-      cell.ch = cell.wisp || RAMP[clamp(Math.round(ink * (RAMP.length - 1)), 0, RAMP.length - 1)];
-
-      // Colour: the photo's own colour, a little more saturated, at the brightness of the tone.
-      const grey = (R + G + B) / 3, sat = 1.35;
-      let r = grey + (R - grey) * sat, g = grey + (G - grey) * sat, b = grey + (B - grey) * sat;
-      const m = Math.max(r, g, b, 1);
-      const value = theme === "dark" ? 120 + ink * 135 : 110 - ink * 100;
-      r = clamp((r / m) * value, 0, 255) | 0; g = clamp((g / m) * value, 0, 255) | 0; b = clamp((b / m) * value, 0, 255) | 0;
-      cell.color = `rgb(${r},${g},${b})`;
+      if (cell.visible === false) continue;
+      styleCell(cell);
     }
-    // Film grain texture, made once.
-    grain = document.createElement("canvas");
-    grain.width = grain.height = 160;
-    const g = grain.getContext("2d");
-    const img = g.createImageData(160, 160);
-    for (let i = 0; i < img.data.length; i += 4) {
-      const v = Math.random() * 255;
-      img.data[i] = img.data[i + 1] = img.data[i + 2] = v; img.data[i + 3] = 255;
-    }
-    g.putImageData(img, 0, 0);
-    grain = ctx.createPattern(grain, "repeat");
+    makeGrain();
   }
 
   // Collect the cells inside each eye so we can blink and move the pupils.
@@ -360,7 +715,6 @@
           if (u * u + v * v <= 1) { cell.eye = { u, v }; list.push(cell); }
         }
       }
-      // Eyelid colour = skin just above the eye.
       const lid = grid[Math.round(cy - ry - 1.5)]?.[Math.round(cx)] || list[0];
       for (const cell of list) cell.eye.lid = lid;
       return { cells: list, cx, cy, rx, ry };
@@ -379,11 +733,20 @@
   // ---------- Draw one frame ----------
   function frame(now) {
     requestAnimationFrame(frame);
+    const dt = clamp((now - lastFrameNow) / 1000, 0.001, 0.05);
+    lastFrameNow = now;
     const W = window.innerWidth, H = window.innerHeight;
     const t = (now - startTime) / 1000;
-    const motion = calib && !calib.done ? 0 : reduceMotion ? 0.2 : 1;   // hold still during set-up
+    const motion = calib && !calib.done ? 0 : reduceMotion ? 0.2 : 1;
     const dark = theme === "dark";
     const S = stage;
+    const isVideo = mode === "video";
+    const usePortraitRig = mode === "photo" || (isVideo && videoCalibrated);
+
+    if (isVideo) {
+      processVideoFrame(false);
+      updateVideoTimeline();
+    }
 
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, W, H);
@@ -393,35 +756,40 @@
     ctx.fillRect(S.x, S.y, S.w, S.h);
     if (!cells.length) { ctx.restore(); return; }
 
-    // Smooth mouse: glide toward the pointer, fade in/out.
-    mouse.sx += (mouse.x - mouse.sx) * 0.14;
-    mouse.sy += (mouse.y - mouse.sy) * 0.14;
-    mouse.presence += ((mouse.active ? 1 : 0) - mouse.presence) * 0.06;
+    const mouseLerp = smoothStepRate(10, dt);
+    const presLerp = smoothStepRate(5, dt);
+    mouse.sx += (mouse.x - mouse.sx) * mouseLerp;
+    mouse.sy += (mouse.y - mouse.sy) * mouseLerp;
+    mouse.presence += ((mouse.active ? 1 : 0) - mouse.presence) * presLerp;
 
     drawBackdrop(t, motion, dark);
 
-    // Camera: starts close on the eyes and pulls back during the reveal,
-    // then keeps a slow drift and gentle push-in.
+    // Camera: pull-back reveal, then gentle drift.
+    const revealDur = isVideo ? VIDEO_REVEAL_SECONDS : REVEAL_SECONDS;
     const face = settings.face || { x: 0.5, y: 0.35 };
-    const eyeY = eyes.length ? eyes[0].cy / rows : face.y;
-    const intro = easeOut(t / (REVEAL_SECONDS + 1.6));
-    const fx = offsetX + face.x * cols * cellW;
-    const fy = offsetY + (eyeY + (face.y - eyeY) * intro) * rows * cellH;
-    const zoom = (1 + (1 - intro) * 0.9 * motion) *
-                 (1 + motion * 0.05 * smooth(REVEAL_SECONDS, REVEAL_SECONDS + 5, t) * (0.5 - 0.5 * Math.cos(t * 0.14)));
-    const driftX = Math.sin(t * 0.21) * 8 * motion, driftY = Math.cos(t * 0.17) * 5 * motion;
-    const breathe = Math.sin(t * 1.25) * motion;  // ~12 breaths a minute
+    const focusX = usePortraitRig ? face.x : 0.5;
+    const focusY = usePortraitRig ? face.y : 0.5;
+    const eyeY = usePortraitRig && eyes.length ? eyes[0].cy / rows : focusY;
+    const intro = easeOut(t / (revealDur + (isVideo ? 0.9 : 1.6)));
+    const fx = offsetX + focusX * cols * cellW;
+    const fy = offsetY + (eyeY + (focusY - eyeY) * intro) * rows * cellH;
+    const zoomAmount = isVideo ? 0.38 : 0.9;
+    const driftScale = isVideo ? 0.35 : 1;
+    const zoom = (1 + (1 - intro) * zoomAmount * motion) *
+                 (1 + motion * (isVideo ? 0.02 : 0.05) * smooth(revealDur, revealDur + 5, t) * (0.5 - 0.5 * Math.cos(t * 0.14)));
+    const driftX = Math.sin(t * 0.21) * 8 * driftScale * motion;
+    const driftY = Math.cos(t * 0.17) * 5 * driftScale * motion;
+    const breathe = usePortraitRig ? Math.sin(t * 1.25) * motion : 0;
+
     ctx.save();
     ctx.translate(fx + driftX, fy + driftY);
     ctx.scale(zoom, zoom);
     ctx.translate(-fx, -fy);
 
-    // Screen → portrait space (so the cursor lines up even while zoomed).
     const toWorld = (sx, sy) => [(sx - fx - driftX) / zoom + fx, (sy - fy - driftY) / zoom + fy];
     const [mx, my] = toWorld(mouse.sx, mouse.sy);
     const R = mouseRadius / zoom, pres = mouse.presence;
 
-    // Soft spotlight under the cursor.
     if (pres > 0.01) {
       const spot = ctx.createRadialGradient(mx, my, 0, mx, my, R * 1.3);
       spot.addColorStop(0, dark ? `rgba(255,255,255,${0.12 * pres})` : `rgba(255,255,255,${0.5 * pres})`);
@@ -430,14 +798,14 @@
       ctx.fillRect(mx - R * 1.3, my - R * 1.3, R * 2.6, R * 2.6);
     }
 
-    // Eyes follow the cursor (or wander when idle).
     const eyeMidX = offsetX + (eyes.length ? eyes.reduce((s, e) => s + e.cx, 0) / eyes.length : 0) * cellW;
     const eyeMidY = offsetY + (eyes.length ? eyes[0].cy : 0) * cellH;
     const wanderX = Math.sin(t * 0.4) * 0.4, wanderY = Math.sin(t * 0.3) * 0.2;
     const targetX = wanderX + (clamp((mx - eyeMidX) / 300, -1, 1) - wanderX) * pres;
     const targetY = wanderY + (clamp((my - eyeMidY) / 300, -1, 1) - wanderY) * pres;
-    gaze.x += (targetX - gaze.x) * 0.08; gaze.y += (targetY - gaze.y) * 0.08;
-    const blink = blinkAmount(t);
+    const gazeLerp = smoothStepRate(6, dt);
+    gaze.x += (targetX - gaze.x) * gazeLerp; gaze.y += (targetY - gaze.y) * gazeLerp;
+    const blink = usePortraitRig ? blinkAmount(t) : 0;
     const wind = settings.wind || { x: 1, y: 0 };
     const chestX = offsetX + cols * cellW * 0.5;
 
@@ -446,12 +814,15 @@
 
     ctx.font = `bold ${cellH * 1.1}px ${FONT}`;
     ctx.textBaseline = "top";
-    let lastStyle = "";
-    const glowing = [];   // characters to re-draw with a light overlay
+    let lastColor = "", lastAlpha = -1;
+    const glowing = [];
+    const revealSpan = isVideo ? 0.5 : 0.7;
 
-    for (const cell of cells) {
-      // Reveal: characters scramble, then settle into place.
-      const p = (t - cell.delay) / 0.7;
+    for (let i = 0; i < cells.length; i++) {
+      const cell = cells[i];
+      if (cell.visible === false) continue;
+
+      const p = (t - cell.delay) / revealSpan;
       if (p <= 0) continue;
       let ch = cell.ch, color = cell.color, alpha = cell.fade;
       if (p < 1) {
@@ -463,61 +834,58 @@
       let y = offsetY + cell.r * cellH;
       let glow = 0;
 
-      // Shoulders rise and fall a little with each breath.
-      // Breathing moves the whole lower body: the chest rises, widens slightly and settles,
-      // and the shoulders sway a touch from side to side.
-      const lower = smooth(0.45, 1, cell.body);
-      y -= breathe * 3.2 * lower;
-      x += (x - chestX) * 0.006 * breathe * lower + Math.sin(t * 0.55) * 1.6 * lower * motion;
+      if (usePortraitRig) {
+        const lower = smooth(0.45, 1, cell.body);
+        y -= breathe * 3.2 * lower;
+        x += (x - chestX) * 0.006 * breathe * lower + Math.sin(t * 0.55) * 1.6 * lower * motion;
 
-      // Hair sways like it is caught in a soft breeze.
-      // Hair: gusts push the strands that catch the wind in the wind's direction,
-      // then they settle back. The push grows toward the tips.
-      if (cell.hair) {
-        const w = cell.hair * motion * cell.sAmp;
-        const sp = cell.sSpeed, ph = cell.sPhase;
-        const gust = Math.pow(0.5 + 0.5 * Math.sin(t * sp + ph - cell.r * 0.09), 2);   // 0..1
-        const flutter = Math.sin(t * sp * 3.1 + cell.r * 0.35 + ph * 2) * 0.25;
-        x += (wind.x * gust * 2.4 + flutter) * w * cellW;
-        y += (wind.y * gust * 2.4) * w * cellH * 0.6;
-      }
+        if (cell.hair) {
+          const w = cell.hair * motion * cell.sAmp;
+          const sp = cell.sSpeed, ph = cell.sPhase;
+          const gust = Math.pow(0.5 + 0.5 * Math.sin(t * sp + ph - cell.r * 0.09), 2);
+          const flutter = Math.sin(t * sp * 3.1 + cell.r * 0.35 + ph * 2) * 0.25;
+          x += (wind.x * gust * 2.4 + flutter) * w * cellW;
+          y += (wind.y * gust * 2.4) * w * cellH * 0.6;
+        }
 
-      // Fingers: a dark gap between them, a brighter core, and a glint that runs
-      // from knuckle to fingertip, one finger after another.
-      if (cell.finger !== undefined && p >= 1) {
-        if (cell.crease) { ch = ":"; alpha *= 0.5; }
-        else {
-          if (cell.core) ch = "@";
-          const wave = (t * 0.7 - cell.finger * 0.18) % 2.5;         // each finger a little later
-          const glint = 1 - Math.abs(wave * 1.6 - cell.along) * 4;      // bright spot sliding along
-          glow = Math.max(glow, cell.core ? 0.25 : 0.1, glint > 0 ? glint * 0.9 : 0);
+        if (cell.finger !== undefined && p >= 1) {
+          if (cell.crease) { ch = ":"; alpha *= 0.5; }
+          else {
+            if (cell.core) ch = "@";
+            const wave = (t * 0.7 - cell.finger * 0.18) % 2.5;
+            const glint = 1 - Math.abs(wave * 1.6 - cell.along) * 4;
+            glow = Math.max(glow, cell.core ? 0.25 : 0.1, glint > 0 ? glint * 0.9 : 0);
+          }
+        }
+
+        if (cell.eye && p >= 1) {
+          const src = grid[cell.r - Math.round(gaze.y)]?.[cell.c - Math.round(gaze.x * 2)];
+          if (src && src.eye && src.visible !== false && Math.abs(cell.eye.u) < 0.85) {
+            ch = src.ch; color = src.color;
+          }
+          const lidLine = -1 + 2.2 * blink;
+          if (cell.eye.v < lidLine - 0.35 && cell.eye.lid) {
+            ch = cell.eye.lid.ch; color = cell.eye.lid.color;
+          } else if (cell.eye.v < lidLine + 0.35 && blink > 0.05) {
+            ch = "-"; color = dark ? "#2a2a2a" : "#111";
+          }
         }
       }
 
-      // Eyes: move pupils toward the gaze, close the lids when blinking.
-      if (cell.eye && p >= 1) {
-        const src = grid[cell.r - Math.round(gaze.y)]?.[cell.c - Math.round(gaze.x * 2)];
-        if (src && src.eye && Math.abs(cell.eye.u) < 0.85) { ch = src.ch; color = src.color; }
-        const lidLine = -1 + 2.2 * blink;   // lid moves from top (-1) to bottom
-        if (cell.eye.v < lidLine - 0.35) { ch = cell.eye.lid.ch; color = cell.eye.lid.color; }
-        else if (cell.eye.v < lidLine + 0.35 && blink > 0.05) { ch = "-"; color = dark ? "#2a2a2a" : "#111"; }
-      }
-
-      // Cursor: soft water-like ripples that keep rolling outward from the pointer.
       if (pres > 0.01) {
         const dx = x - mx, dy = y - my, d2 = dx * dx + dy * dy;
         if (d2 < R * R) {
           const d = Math.sqrt(d2) || 1;
-          const f = Math.pow(1 - d2 / (R * R), 2) * pres;        // fades out toward the edge
-          const wave = Math.sin(d * 0.09 - t * 6);               // rings moving outward
-          const push = wave * f * 4.5 * motion;                  // small, subtle movement
+          const f = Math.pow(1 - d2 / (R * R), 2) * pres;
+          const wave = Math.sin(d * 0.09 - t * 6);
+          const push = wave * f * 4.5 * motion;
           x += (dx / d) * push; y += (dy / d) * push;
-          glow = Math.max(0, wave) * f * 0.6;                   // crests catch the light
+          glow = Math.max(0, wave) * f * 0.6;
         }
       }
 
-      // Click ripples: an expanding ring that lifts and lights the characters.
-      for (const rp of rippleWorld) {
+      for (let ri = 0; ri < rippleWorld.length; ri++) {
+        const rp = rippleWorld[ri];
         const radius = rp.age * 420;
         const rdx = x - rp.x, rdy = y - rp.y, rd = Math.hypot(rdx, rdy);
         const band = 1 - Math.abs(rd - radius) / 50;
@@ -528,18 +896,15 @@
         }
       }
 
-      // Shimmer: a few random characters twinkle each moment.
       if (p >= 1 && hash(cell.c, cell.r, Math.floor(t * 4)) > 0.996) glow = Math.max(glow, 0.6);
 
-      if (ch === " ") continue;
-      if (color + alpha !== lastStyle) {
-        ctx.fillStyle = color; ctx.globalAlpha = alpha; lastStyle = color + alpha;
-      }
+      if (ch === " " || alpha <= 0.01) continue;
+      if (color !== lastColor) { ctx.fillStyle = color; lastColor = color; }
+      if (alpha !== lastAlpha) { ctx.globalAlpha = alpha; lastAlpha = alpha; }
       ctx.fillText(ch, x, y);
       if (glow > 0.03) glowing.push(ch, x, y, glow * cell.fade);
     }
 
-    // Light overlay for glowing characters: fades smoothly with the glow amount.
     ctx.fillStyle = dark ? "#ffffff" : "#000000";
     for (let i = 0; i < glowing.length; i += 4) {
       ctx.globalAlpha = Math.min(1, glowing[i + 3] * 0.8);
@@ -547,15 +912,23 @@
     }
     ctx.globalAlpha = 1;
 
-    if (debug) {   // press D to check eye/face positions against the photo
-      ctx.globalAlpha = 0.4;
-      ctx.drawImage(image, offsetX, offsetY, cols * cellW, rows * cellH);
-      ctx.globalAlpha = 1;
+    if (debug) {
+      const src = getSource();
+      if (src) {
+        ctx.globalAlpha = 0.4;
+        ctx.drawImage(src, offsetX, offsetY, cols * cellW, rows * cellH);
+        ctx.globalAlpha = 1;
+      }
       ctx.strokeStyle = "lime"; ctx.lineWidth = 1;
       const f = settings.face || {};
       ctx.beginPath();
-      ctx.ellipse(offsetX + f.x * cols * cellW, offsetY + f.y * rows * cellH, f.w * cols * cellW, f.h * rows * cellH, 0, 0, 6.29);
-      for (const e of eyes) { ctx.moveTo(offsetX + (e.cx + e.rx) * cellW, offsetY + e.cy * cellH); ctx.ellipse(offsetX + e.cx * cellW, offsetY + e.cy * cellH, e.rx * cellW, e.ry * cellH, 0, 0, 6.29); }
+      if (f.x !== undefined) {
+        ctx.ellipse(offsetX + f.x * cols * cellW, offsetY + f.y * rows * cellH, f.w * cols * cellW, f.h * rows * cellH, 0, 0, 6.29);
+      }
+      for (const e of eyes) {
+        ctx.moveTo(offsetX + (e.cx + e.rx) * cellW, offsetY + e.cy * cellH);
+        ctx.ellipse(offsetX + e.cx * cellW, offsetY + e.cy * cellH, e.rx * cellW, e.ry * cellH, 0, 0, 6.29);
+      }
       for (const poly of settings.body || []) {
         poly.forEach(([hx, hy], i) => ctx[i ? "lineTo" : "moveTo"](offsetX + hx * cols * cellW, offsetY + hy * rows * cellH));
         ctx.closePath();
@@ -563,7 +936,7 @@
       for (const line of settings.fingers || []) {
         line.forEach(([hx, hy], i) => ctx[i ? "lineTo" : "moveTo"](offsetX + hx * cols * cellW, offsetY + hy * rows * cellH));
       }
-      if (settings.hand) {
+      if (settings.hand && settings.hand.length) {
         settings.hand.forEach(([hx, hy], i) => ctx[i ? "lineTo" : "moveTo"](offsetX + hx * cols * cellW, offsetY + hy * rows * cellH));
         ctx.closePath();
       }
@@ -576,64 +949,81 @@
     ctx.restore();
   }
 
-  // Faint drifting ASCII "fog" behind the portrait, brighter inside a beam of light.
+  // Faint drifting ASCII "fog" behind the portrait/video, brighter inside a beam of light.
   function drawBackdrop(t, motion, dark) {
     const S = stage;
-    ctx.font = `${bg.h * 0.95}px ${FONT}`;
-    ctx.textBaseline = "top";
-    ctx.fillStyle = dark ? "rgb(200,200,200)" : "rgb(90,90,90)";
-    const tm = t * motion;
     const fade = smooth(0, 1.5, t);
-    for (let r = 0; r < bg.rows; r++) {
-      for (let c = 0; c < bg.cols; c++) {
-        if (bg.skip[r * bg.cols + c]) continue;
-        // Layered waves = cheap smooth noise.
-        const n = Math.sin(c * 0.09 + tm * 0.35) + Math.sin(r * 0.15 - tm * 0.25 + c * 0.03) +
-                  Math.sin((c + r) * 0.05 + tm * 0.2);
-        const v = (n + 3) / 6;                                   // 0..1
-        // Diagonal beam from the top-left corner.
-        const u = c / bg.cols, w = r / bg.rows;
-        const beam = Math.exp(-Math.pow((u - 0.15 - w * 0.55) * 4.2, 2)) * (1 - w * 0.5);
-        const level = v * (0.35 + beam * 0.9);
-        if (level < 0.26) continue;
-        ctx.globalAlpha = fade * clamp((level - 0.26) * (dark ? 0.9 : 0.6), 0, 0.45);
-        ctx.fillText(BG_RAMP[clamp(Math.floor(level * BG_RAMP.length), 1, BG_RAMP.length - 1)], S.x + c * bg.w, S.y + r * bg.h);
+    if (fade > 0.01) {
+      ctx.font = `${bg.h * 0.95}px ${FONT}`;
+      ctx.textBaseline = "top";
+      ctx.fillStyle = dark ? "rgb(200,200,200)" : "rgb(90,90,90)";
+      const tm = t * motion;
+      let lastA = -1;
+      for (let r = 0; r < bg.rows; r++) {
+        for (let c = 0; c < bg.cols; c++) {
+          if (bg.skip && bg.skip[r * bg.cols + c]) continue;
+          const n = Math.sin(c * 0.09 + tm * 0.35) + Math.sin(r * 0.15 - tm * 0.25 + c * 0.03) +
+                    Math.sin((c + r) * 0.05 + tm * 0.2);
+          const v = (n + 3) / 6;
+          const u = c / bg.cols, w = r / bg.rows;
+          const beam = Math.exp(-Math.pow((u - 0.15 - w * 0.55) * 4.2, 2)) * (1 - w * 0.5);
+          const level = v * (0.35 + beam * 0.9);
+          if (level < 0.26) continue;
+          const a = Math.round(fade * clamp((level - 0.26) * (dark ? 0.9 : 0.6), 0, 0.45) * 20) / 20;
+          if (a <= 0) continue;
+          if (a !== lastA) { ctx.globalAlpha = a; lastA = a; }
+          ctx.fillText(BG_RAMP[clamp(Math.floor(level * BG_RAMP.length), 1, BG_RAMP.length - 1)], S.x + c * bg.w, S.y + r * bg.h);
+        }
       }
+      ctx.globalAlpha = 1;
     }
-    ctx.globalAlpha = 1;
 
-    // Floating dust motes.
     ctx.fillStyle = dark ? "rgba(255,255,255,0.35)" : "rgba(0,0,0,0.2)";
-    for (const d of dust) {
+    for (let i = 0; i < dust.length; i++) {
+      const d = dust[i];
       const x = S.x + ((d.x + t * 0.004 * d.s) % 1) * S.w;
       const y = S.y + ((d.y - t * 0.006 * d.s + 1) % 1) * S.h + Math.sin(t * 0.5 + d.p) * 8;
       ctx.fillRect(x, y, d.s * 1.8, d.s * 1.8);
     }
   }
 
-  // Glow: a blurred copy of the frame added on top, so the white characters bloom
-  // like a bright screen. Done at low resolution so it stays fast.
+  // Fast GPU-friendly glow: two-stage bilinear downscale (1/4 -> 1/8) and upscale,
+  // avoiding slow per-frame ctx.filter="blur(...)" stalls across browsers.
   const bloom = document.createElement("canvas");
   const bctx = bloom.getContext("2d");
+  const bloom2 = document.createElement("canvas");
+  const bctx2 = bloom2.getContext("2d");
   function drawBloom(W, H) {
-    const bw = Math.ceil(W / 3), bh = Math.ceil(H / 3);
+    const bw = Math.max(2, Math.ceil(W / 4)), bh = Math.max(2, Math.ceil(H / 4));
+    const b2w = Math.max(2, Math.ceil(bw / 2)), b2h = Math.max(2, Math.ceil(bh / 2));
     if (bloom.width !== bw || bloom.height !== bh) { bloom.width = bw; bloom.height = bh; }
-    bctx.drawImage(canvas, 0, 0, bloom.width, bloom.height);
+    if (bloom2.width !== b2w || bloom2.height !== b2h) { bloom2.width = b2w; bloom2.height = b2h; }
+    bctx.imageSmoothingEnabled = true;
+    bctx.drawImage(canvas, 0, 0, bw, bh);
+    bctx2.imageSmoothingEnabled = true;
+    bctx2.drawImage(bloom, 0, 0, b2w, b2h);
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
-    ctx.globalAlpha = 0.6;
-    ctx.filter = "blur(5px)";
+    ctx.imageSmoothingEnabled = true;
+    ctx.globalAlpha = 0.28;
     ctx.drawImage(bloom, 0, 0, W, H);
+    ctx.globalAlpha = 0.34;
+    ctx.drawImage(bloom2, 0, 0, W, H);
     ctx.restore();
   }
 
-  // Finishing touches over the whole frame: vignette, film grain, fade from black.
+  // Finishing touches over the whole frame: cached vignette, film grain, fade from black.
   function drawLens(t, dark) {
     const S = stage, cx = S.x + S.w / 2, cy = S.y + S.h / 2;
-    const vig = ctx.createRadialGradient(cx, cy, S.h * 0.45, cx, cy, S.w * 0.66);
-    vig.addColorStop(0, "rgba(0,0,0,0)");
-    vig.addColorStop(1, dark ? "rgba(0,0,0,0.6)" : "rgba(0,0,0,0.25)");
-    ctx.fillStyle = vig;
+    const vigKey = `${S.w}x${S.h}:${dark ? 1 : 0}`;
+    if (cachedVigKey !== vigKey) {
+      cachedVigKey = vigKey;
+      const vig = ctx.createRadialGradient(cx, cy, S.h * 0.45, cx, cy, S.w * 0.66);
+      vig.addColorStop(0, "rgba(0,0,0,0)");
+      vig.addColorStop(1, dark ? "rgba(0,0,0,0.6)" : "rgba(0,0,0,0.25)");
+      cachedVig = vig;
+    }
+    ctx.fillStyle = cachedVig;
     ctx.fillRect(S.x, S.y, S.w, S.h);
 
     if (grain) {
@@ -646,69 +1036,765 @@
       ctx.restore();
     }
 
-    const fadeIn = 1 - smooth(0, 1.2, t);
+    const fadeIn = 1 - smooth(0, 1.0, t);
     if (fadeIn > 0) { ctx.fillStyle = `rgba(0,0,0,${fadeIn})`; ctx.fillRect(S.x, S.y, S.w, S.h); }
   }
 
+  // ---------- Cleanup helper when switching media ----------
+  function resetMedia() {
+    stopRecording();
+    if (typeof stopCodeCapture === "function") stopCodeCapture(false);
+    if (video) {
+      if (rvfcHandle && typeof video.cancelVideoFrameCallback === "function") {
+        video.cancelVideoFrameCallback(rvfcHandle);
+        rvfcHandle = 0;
+      }
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+      video = null;
+    }
+    if (currentObjectUrl) {
+      URL.revokeObjectURL(currentObjectUrl);
+      currentObjectUrl = null;
+    }
+    image = null;
+    cells = [];
+    grid = [];
+    eyes = [];
+    calib = null;
+    videoCalibrated = false;
+    bgAutoDetected = false;
+    toneInitialized = false;
+    capturedFrames = [];
+    clearTimeout(idleTimer);
+    if (vcBar) { setShown(vcBar, false); vcBar.classList.remove("is-idle"); }
+    setShown(photoCodeBtn, false);
+    lastShownTime = "";
+    lastSeekVal = -1;
+  }
+
   // ---------- Loading photos ----------
-  function load(src, newSettings) {
+  function loadPhoto(src, newSettings) {
+    resetMedia();
     const img = new Image();
     img.onload = () => {
+      mode = "photo";
       image = img;
       if (newSettings) settings = newSettings;
       startTime = performance.now();
       build();
+      setShown(photoCodeBtn, true);
+    };
+    img.onerror = () => {
+      showToast("Could not load that image file.", 5000);
     };
     img.src = src;
   }
 
-  // ---------- Choosing a photo in the browser ----------
-  // Nothing is uploaded anywhere: the photo is read and drawn right here on your computer.
+  // ---------- Loading videos ----------
+  function scheduleVideoFrameCallback() {
+    if (!video || typeof video.requestVideoFrameCallback !== "function") return;
+    rvfcHandle = video.requestVideoFrameCallback(() => {
+      videoFrameDirty = true;
+      scheduleVideoFrameCallback();
+    });
+  }
+
+  function loadVideo(src, newSettings, isObjectUrl = false) {
+    resetMedia();
+    if (isObjectUrl) currentObjectUrl = src;
+
+    const v = document.createElement("video");
+    v.src = src;
+    v.playsInline = true;
+    v.loop = true;
+    v.muted = true;
+    v.preload = "auto";
+    if (!isObjectUrl && /^https?:/i.test(src)) v.crossOrigin = "anonymous";
+
+    v.addEventListener("loadeddata", () => {
+      if (video !== v) return;
+      mode = "video";
+      if (newSettings) settings = newSettings;
+      startTime = performance.now();
+      build();
+      setShown(vcBar, true);
+      updateVideoButtons();
+      pokeControls();
+      scheduleVideoFrameCallback();
+      v.play().catch(() => {
+        showToast("Video loaded. Click <b>▶</b> or press <b>Space</b> to play.", 6000);
+        updateVideoButtons();
+      });
+    }, { once: true });
+
+    v.addEventListener("play", () => { updateVideoButtons(); pokeControls(); });
+    v.addEventListener("pause", () => { updateVideoButtons(); pokeControls(); });
+    v.addEventListener("volumechange", updateVideoButtons);
+    v.addEventListener("seeked", () => {
+      toneInitialized = false;
+      videoFrameDirty = true;
+      processVideoFrame(true);
+    });
+    v.addEventListener("ended", () => {
+      updateVideoButtons();
+      if (recorder && recorder.state === "recording") stopRecording();
+    });
+    v.addEventListener("error", () => {
+      showToast("Could not play that video format in this browser. Try MP4 (H.264) or WebM.", 6000);
+    });
+
+    video = v;
+  }
+
+  function load(src, newSettings) {
+    if (isVideoSrc(src)) loadVideo(src, newSettings, false);
+    else loadPhoto(src, newSettings);
+  }
+
+  // ---------- Choosing a photo or video in the browser ----------
   const welcome = document.getElementById("welcome");
+  const dropOverlay = document.getElementById("drop-overlay");
   const toast = document.getElementById("toast");
-  const showToast = (html) => { toast.innerHTML = html; toast.hidden = !html; };
+  const showToast = (html, autoHideMs = 0) => {
+    clearTimeout(toastTimer);
+    if (!toast) return;
+    if (html) {
+      toast.innerHTML = html;
+      setShown(toast, true);
+      if (autoHideMs > 0) {
+        toastTimer = setTimeout(() => { if (!calib) showToast(""); }, autoHideMs);
+      }
+    } else {
+      setShown(toast, false);
+    }
+  };
 
   function loadFile(file) {
-    if (!file || !file.type.startsWith("image/")) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      // A new photo: keep the wind/clothing defaults, but eyes and hand are unknown until set up.
+    if (!file) return;
+    if (isVideoFile(file)) {
       const base = window.PORTRAIT_SETTINGS || {};
-      load(reader.result, { face: base.face || { x: 0.5, y: 0.42, w: 0.18, h: 0.28 }, wind: base.wind });
-      if (welcome) welcome.hidden = true;
-      showToast("Photo loaded. Press <b>C</b> and click your eyes and chin to switch on blinking and eye-tracking.");
-      setTimeout(() => { if (!calib) showToast(""); }, 8000);
-    };
-    reader.readAsDataURL(file);
+      const url = URL.createObjectURL(file);
+      loadVideo(url, { face: base.face || { x: 0.5, y: 0.45, w: 0.22, h: 0.28 }, wind: base.wind }, true);
+      setShown(welcome, false);
+      showToast("Video loaded. <b>Space</b> play/pause · <b>B</b> background · <b>E</b> record · <b>K</b> code.", 6000);
+      return;
+    }
+    if (isImageFile(file)) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const base = window.PORTRAIT_SETTINGS || {};
+        loadPhoto(reader.result, { face: base.face || { x: 0.5, y: 0.42, w: 0.18, h: 0.28 }, wind: base.wind });
+        setShown(welcome, false);
+        showToast("Photo loaded. Press <b>C</b> to calibrate eyes, or click <b>&lt;/&gt; Code</b> to export.", 7000);
+      };
+      reader.readAsDataURL(file);
+      return;
+    }
+    showToast("Please choose an image or video file.", 4000);
   }
-  window.addEventListener("dragover", (e) => e.preventDefault());
-  window.addEventListener("drop", (e) => { e.preventDefault(); loadFile(e.dataTransfer.files[0]); });
+
+  let dragDepth = 0;
+  window.addEventListener("dragenter", (e) => {
+    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes("Files")) return;
+    e.preventDefault();
+    dragDepth++;
+    setShown(dropOverlay, true);
+  });
+  window.addEventListener("dragover", (e) => { e.preventDefault(); });
+  window.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) setShown(dropOverlay, false);
+  });
+  window.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    setShown(dropOverlay, false);
+    loadFile(e.dataTransfer.files[0]);
+  });
   const picker = document.getElementById("picker");
-  if (picker) picker.addEventListener("change", () => loadFile(picker.files[0]));
+  if (picker) picker.addEventListener("change", () => { loadFile(picker.files[0]); picker.value = ""; });
+  const vcPicker = document.getElementById("vc-picker");
+  if (vcPicker) vcPicker.addEventListener("change", () => { loadFile(vcPicker.files[0]); vcPicker.value = ""; });
+
+  // ---------- Video control bar wiring ----------
+  const vcBar = document.getElementById("video-controls");
+  const vcPlay = document.getElementById("vc-play");
+  const vcTime = document.getElementById("vc-time");
+  const vcSeek = document.getElementById("vc-seek");
+  const vcMute = document.getElementById("vc-mute");
+  const vcLoop = document.getElementById("vc-loop");
+  const vcSpeed = document.getElementById("vc-speed");
+  const vcBg = document.getElementById("vc-bg");
+  const vcRecord = document.getElementById("vc-record");
+
+  function pokeControls() {
+    if (!vcBar || mode !== "video") return;
+    vcBar.classList.remove("is-idle");
+    clearTimeout(idleTimer);
+    if (video && !video.paused && !isSeeking && !isShown(codeModal) && !(recorder && recorder.state === "recording")) {
+      idleTimer = setTimeout(() => {
+        if (mode === "video" && video && !video.paused && !isSeeking && !isShown(codeModal) && !(recorder && recorder.state === "recording")) {
+          vcBar.classList.add("is-idle");
+        }
+      }, 2800);
+    }
+  }
+
+  function updateBgButton() {
+    if (!vcBg) return;
+    vcBg.textContent = bgMode === "auto" ? "BG: Cutout" : "BG: Full";
+    vcBg.classList.toggle("active", bgMode === "auto");
+  }
+
+  function updateVideoButtons() {
+    if (!video) return;
+    if (vcPlay) vcPlay.textContent = video.paused ? "▶" : "❚❚";
+    if (vcMute) vcMute.textContent = video.muted ? "🔇" : "🔊";
+    if (vcLoop) vcLoop.classList.toggle("active", video.loop);
+    if (vcSpeed) vcSpeed.value = String(video.playbackRate);
+    updateBgButton();
+  }
+
+  function updateVideoTimeline() {
+    if (!video || !vcTime || !vcSeek) return;
+    const dur = video.duration;
+    const text = `${formatTime(video.currentTime)} / ${formatTime(dur)}`;
+    if (text !== lastShownTime) {
+      lastShownTime = text;
+      vcTime.textContent = text;
+    }
+    if (!isSeeking && Number.isFinite(dur) && dur > 0) {
+      const val = Math.round((video.currentTime / dur) * 1000);
+      if (val !== lastSeekVal) {
+        lastSeekVal = val;
+        vcSeek.value = String(val);
+        vcSeek.style.setProperty("--seek-pct", `${val / 10}%`);
+      }
+    }
+  }
+
+  function togglePlay() {
+    if (mode !== "video" || !video) return;
+    if (video.paused) video.play().catch(() => {});
+    else video.pause();
+  }
+  function toggleMute() {
+    if (mode !== "video" || !video) return;
+    video.muted = !video.muted;
+  }
+  function toggleBgMode() {
+    if (mode !== "video" || !video) return;
+    bgMode = bgMode === "auto" ? "none" : "auto";
+    toneInitialized = false;
+    updateBgButton();
+    processVideoFrame(true);
+  }
+
+  if (vcPlay) vcPlay.addEventListener("click", togglePlay);
+  if (vcMute) vcMute.addEventListener("click", toggleMute);
+  if (vcLoop) vcLoop.addEventListener("click", () => {
+    if (!video) return;
+    video.loop = !video.loop;
+    updateVideoButtons();
+  });
+  if (vcSpeed) vcSpeed.addEventListener("change", () => {
+    if (!video) return;
+    video.playbackRate = parseFloat(vcSpeed.value) || 1;
+  });
+  if (vcBg) vcBg.addEventListener("click", toggleBgMode);
+  if (vcSeek) {
+    vcSeek.addEventListener("pointerdown", () => { isSeeking = true; pokeControls(); });
+    vcSeek.addEventListener("input", () => {
+      if (!video || !Number.isFinite(video.duration)) return;
+      const val = Number(vcSeek.value);
+      vcSeek.style.setProperty("--seek-pct", `${val / 10}%`);
+      lastSeekVal = val;
+      video.currentTime = (val / 1000) * video.duration;
+      updateVideoTimeline();
+    });
+    const finishSeek = () => { isSeeking = false; pokeControls(); };
+    vcSeek.addEventListener("pointerup", finishSeek);
+    vcSeek.addEventListener("change", finishSeek);
+  }
+
+  // ---------- WebM Export (Record canvas) ----------
+  function pickRecorderMime() {
+    if (typeof MediaRecorder === "undefined") return "";
+    const candidates = [
+      "video/webm;codecs=vp9,opus",
+      "video/webm;codecs=vp9",
+      "video/webm;codecs=vp8,opus",
+      "video/webm;codecs=vp8",
+      "video/webm",
+    ];
+    return candidates.find((t) => MediaRecorder.isTypeSupported(t)) || "";
+  }
+
+  function startRecording() {
+    if (mode !== "video" || !video) return;
+    if (typeof canvas.captureStream !== "function" || typeof MediaRecorder === "undefined") {
+      showToast("Recording is not supported in this browser. Try Chrome, Edge, or Firefox.");
+      setTimeout(() => showToast(""), 5000);
+      return;
+    }
+    const stream = canvas.captureStream(30);
+    // Attach audio track from the video when available and unmuted.
+    try {
+      if (!video.muted && typeof video.captureStream === "function") {
+        const audioTracks = video.captureStream().getAudioTracks();
+        if (audioTracks.length) stream.addTrack(audioTracks[0]);
+      }
+    } catch { /* fall back to video-only recording */ }
+
+    const mimeType = pickRecorderMime();
+    try {
+      recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+    } catch {
+      recorder = new MediaRecorder(stream);
+    }
+    recChunks = [];
+    recorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) recChunks.push(e.data); };
+    recorder.onstop = () => {
+      if (recChunks.length) {
+        const blob = new Blob(recChunks, { type: recorder.mimeType || "video/webm" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.download = "sam.animation.webm";
+        a.href = url;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+        showToast("Saved <b>sam.animation.webm</b>.", 4000);
+      }
+      recChunks = [];
+      recorder = null;
+      if (vcRecord) { vcRecord.classList.remove("recording"); vcRecord.textContent = "● Rec"; }
+      pokeControls();
+    };
+    recorder.start(250);
+    if (video.paused) video.play().catch(() => {});
+    if (vcRecord) { vcRecord.classList.add("recording"); vcRecord.textContent = "■ Stop"; }
+    pokeControls();
+    showToast("Recording ASCII video… click <b>■ Stop</b> (or press <b>E</b>) to save WebM.");
+  }
+
+  function stopRecording() {
+    if (recorder && recorder.state !== "inactive") recorder.stop();
+  }
+
+  function toggleRecord() {
+    if (recorder && recorder.state === "recording") stopRecording();
+    else startRecording();
+  }
+  if (vcRecord) vcRecord.addEventListener("click", toggleRecord);
+
+  // ---------- Code Export Modal (ASCII Text / Colored HTML / Live Code) ----------
+  const photoCodeBtn = document.getElementById("photo-code-btn");
+  const vcCode = document.getElementById("vc-code");
+  const codeModal = document.getElementById("code-modal");
+  const codeOutput = document.getElementById("code-output");
+  const codeMeta = document.getElementById("code-meta");
+  const codeClose = document.getElementById("code-close");
+  const codeCopy = document.getElementById("code-copy");
+  const codeDownload = document.getElementById("code-download");
+  const codeVideoOpts = document.getElementById("code-video-options");
+  const codeCaptureBtn = document.getElementById("code-capture-btn");
+  const codeCaptureStatus = document.getElementById("code-capture-status");
+  const codeColorChk = document.getElementById("code-color");
+  const codeColsSel = document.getElementById("code-cols");
+  const codeTabs = Array.from(document.querySelectorAll(".code-tab"));
+
+  let activeCodeTab = "txt";
+  let currentExportName = "sam.animation-ascii.txt";
+  let currentExportMime = "text/plain;charset=utf-8";
+  let capturedFrames = [];
+  let captureTimer = 0;
+  let captureFps = 10;
+  const MAX_CAPTURE_FRAMES = 120; // 12 seconds @ 10 fps
+
+  const escHtml = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const rgbToHex3 = (rgb) => {
+    const m = rgb.match(/\d+/g);
+    if (!m) return "#eee";
+    const h = (v) => Math.max(0, Math.min(15, Math.round(Number(v) / 17))).toString(16);
+    return `#${h(m[0])}${h(m[1])}${h(m[2])}`;
+  };
+  const fmtBytes = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(2)} MB`;
+
+  // Snapshot the current ASCII grid (photo or current video frame) downsampled to maxCols.
+  function sampleCurrentAscii(maxCols = 120, includeColor = true) {
+    if (!cols || !rows || !grid.length) return { cols: 0, rows: 0, lines: [], htmlLines: [] };
+    const outCols = Math.min(cols, maxCols);
+    const outRows = Math.max(10, Math.round((rows / cols) * outCols));
+    const lines = [];
+    const htmlLines = [];
+    for (let r = 0; r < outRows; r++) {
+      const sr = Math.min(rows - 1, Math.floor((r + 0.5) * rows / outRows));
+      let line = "";
+      let html = "";
+      let runColor = "", runBuf = "";
+      const flush = () => {
+        if (!runBuf) return;
+        html += runColor ? `<span style="color:${runColor}">${escHtml(runBuf)}</span>` : escHtml(runBuf);
+        runBuf = "";
+      };
+      for (let c = 0; c < outCols; c++) {
+        const sc = Math.min(cols - 1, Math.floor((c + 0.5) * cols / outCols));
+        const cell = grid[sr]?.[sc];
+        const visible = cell && cell.visible !== false && cell.ch && cell.ch !== " " && (cell.fade === undefined || cell.fade > 0.04);
+        const ch = visible ? cell.ch : " ";
+        line += ch;
+        if (includeColor) {
+          const hex = ch === " " ? "" : rgbToHex3(cell.color || "");
+          if (hex !== runColor) { flush(); runColor = hex; }
+          runBuf += ch;
+        }
+      }
+      if (includeColor) { flush(); htmlLines.push(html); }
+      lines.push(line);
+    }
+    return { cols: outCols, rows: outRows, lines, htmlLines };
+  }
+
+  function buildAsciiTextCode() {
+    const snap = sampleCurrentAscii(140, false);
+    currentExportName = "sam.animation-ascii.txt";
+    currentExportMime = "text/plain;charset=utf-8";
+    return snap.lines.join("\n");
+  }
+
+  function buildColoredHtmlCode() {
+    const snap = sampleCurrentAscii(128, true);
+    const dark = theme === "dark";
+    const bgHex = dark ? "#050506" : "#f2f2f2";
+    const fgHex = dark ? "#eeeeee" : "#191919";
+    currentExportName = "sam.animation-ascii.html";
+    currentExportMime = "text/html;charset=utf-8";
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>sam.animation ASCII</title>
+<style>
+  html, body { margin: 0; min-height: 100%; background: ${bgHex}; color: ${fgHex}; display: grid; place-items: center; overflow: auto; }
+  pre { margin: 16px; font: bold clamp(4px, 0.95vw, 10px)/1.0 'Courier New', ui-monospace, Menlo, monospace; letter-spacing: 0.04em; white-space: pre; }
+</style>
+</head>
+<body>
+<pre>${snap.htmlLines.join("\n")}</pre>
+</body>
+</html>`;
+  }
+
+  // Build compact JSON payload for a standalone animated HTML player of the current photo.
+  function buildLivePhotoHtml() {
+    const dark = theme === "dark";
+    const bgHex = dark ? "#050506" : "#f2f2f2";
+    const fgHex = dark ? "#eeeeee" : "#191919";
+    const snap = sampleCurrentAscii(120, true);
+    // Keep exact cell characters + hex colors + basic fade for living shimmer/ripple replay.
+    const palette = [];
+    const palMap = new Map();
+    const colorIdx = (hex) => {
+      if (!palMap.has(hex)) { palMap.set(hex, palette.length); palette.push(hex); }
+      return palMap.get(hex);
+    };
+    const data = [];
+    for (let r = 0; r < snap.rows; r++) {
+      const sr = Math.min(rows - 1, Math.floor((r + 0.5) * rows / snap.rows));
+      for (let c = 0; c < snap.cols; c++) {
+        const sc = Math.min(cols - 1, Math.floor((c + 0.5) * cols / snap.cols));
+        const cell = grid[sr]?.[sc];
+        if (!cell || cell.visible === false || !cell.ch || cell.ch === " " || cell.fade <= 0.04) continue;
+        data.push([c, r, cell.ch, colorIdx(rgbToHex3(cell.color)), Math.round(cell.fade * 100) / 100]);
+      }
+    }
+    const payload = JSON.stringify({ w: snap.cols, h: snap.rows, dark, p: palette, d: data });
+    currentExportName = "sam.animation-photo.html";
+    currentExportMime = "text/html;charset=utf-8";
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>sam.animation — Live ASCII Portrait</title>
+<style>
+  html, body { margin: 0; height: 100%; background: ${bgHex}; color: ${fgHex}; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: crosshair; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const DATA = ${payload};
+const canvas = document.getElementById("c"), ctx = canvas.getContext("2d");
+const SCR = "!<>-_\\\\/[]{}=+*^?#%@$&01";
+const mouse = { x: 0, y: 0, active: false }, ripples = [];
+const t0 = performance.now();
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  canvas.width = innerWidth * dpr; canvas.height = innerHeight * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+addEventListener("resize", resize); resize();
+addEventListener("pointermove", (e) => { mouse.x = e.clientX; mouse.y = e.clientY; mouse.active = true; });
+addEventListener("pointerleave", () => { mouse.active = false; });
+addEventListener("pointerdown", (e) => { ripples.push({ x: e.clientX, y: e.clientY, t: (performance.now() - t0) / 1000 }); });
+function draw(now) {
+  requestAnimationFrame(draw);
+  const t = (now - t0) / 1000, W = innerWidth, H = innerHeight;
+  ctx.fillStyle = DATA.dark ? "#050506" : "#f2f2f2"; ctx.fillRect(0, 0, W, H);
+  const cellH = Math.min((H * 0.94) / DATA.h, (W * 0.94) / (DATA.w * 0.6));
+  const cellW = cellH * 0.6;
+  const ox = (W - DATA.w * cellW) / 2, oy = (H - DATA.h * cellH) / 2;
+  ctx.font = "bold " + (cellH * 1.1) + "px 'Courier New', ui-monospace, monospace";
+  ctx.textBaseline = "top";
+  const breath = Math.sin(t * 1.25);
+  for (let i = ripples.length - 1; i >= 0; i--) if (t - ripples[i].t > 2.2) ripples.splice(i, 1);
+  for (const [c, r, ch, ci, fade] of DATA.d) {
+    const delay = (Math.hypot(c / DATA.w - 0.5, r / DATA.h - 0.45) * 2.1) + ((c * 13 + r * 7) % 10) * 0.04;
+    const p = Math.min(1, Math.max(0, (t - delay) / 0.6));
+    if (p <= 0) continue;
+    let x = ox + c * cellW, y = oy + r * cellH;
+    const lower = Math.max(0, (r / DATA.h - 0.45) / 0.55);
+    y -= breath * 3 * lower * lower;
+    if (mouse.active) {
+      const dx = x - mouse.x, dy = y - mouse.y, d = Math.hypot(dx, dy);
+      if (d < 150 && d > 0) { const f = (1 - d / 150) ** 2; const w = Math.sin(d * 0.09 - t * 6) * f * 5; x += (dx / d) * w; y += (dy / d) * w; }
+    }
+    for (const rp of ripples) {
+      const d = Math.hypot(x - rp.x, y - rp.y), band = 1 - Math.abs(d - (t - rp.t) * 380) / 48;
+      if (band > 0) { const k = band * band * (1 - (t - rp.t) / 2.2); x += ((x - rp.x) / (d || 1)) * k * 9; y += ((y - rp.y) / (d || 1)) * k * 9; }
+    }
+    ctx.globalAlpha = fade * p;
+    ctx.fillStyle = DATA.p[ci];
+    ctx.fillText(p < 1 ? SCR[(Math.floor(t * 28 + c + r)) % SCR.length] : ch, x, y);
+  }
+  ctx.globalAlpha = 1;
+}
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>`;
+  }
+
+  // Build a pure-code standalone HTML player for captured ASCII video frames (no video file needed).
+  function buildLiveVideoHtml(frames, useColor) {
+    const dark = theme === "dark";
+    const bgHex = dark ? "#050506" : "#f2f2f2";
+    const fgHex = dark ? "#eeeeee" : "#191919";
+    currentExportName = "sam.animation-video.html";
+    currentExportMime = "text/html;charset=utf-8";
+    const encoded = JSON.stringify(frames);
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>sam.animation — Live ASCII Video</title>
+<style>
+  html, body { margin: 0; height: 100%; background: ${bgHex}; color: ${fgHex}; display: flex; flex-direction: column; align-items: center; justify-content: center; overflow: hidden; font: 12px ui-monospace, Menlo, monospace; }
+  pre { margin: 0; font: bold clamp(4px, 1.05vw, 11px)/1.0 'Courier New', ui-monospace, Menlo, monospace; letter-spacing: 0.04em; white-space: pre; }
+  .bar { position: fixed; bottom: 16px; display: flex; gap: 10px; align-items: center; padding: 6px 12px; border-radius: 999px; background: rgba(128,128,128,0.16); border: 1px solid rgba(128,128,128,0.28); }
+  button { background: transparent; color: inherit; border: 1px solid currentColor; border-radius: 999px; padding: 3px 10px; font: inherit; cursor: pointer; }
+  input[type=range] { width: 160px; }
+</style>
+</head>
+<body>
+<pre id="screen"></pre>
+<div class="bar">
+  <button id="pp" type="button">❚❚</button>
+  <input id="seek" type="range" min="0" max="${Math.max(0, frames.length - 1)}" value="0" />
+  <span id="info">1 / ${frames.length}</span>
+</div>
+<script>
+const FPS = ${captureFps};
+const IS_HTML = ${useColor ? "true" : "false"};
+const FRAMES = ${encoded};
+const screen = document.getElementById("screen");
+const pp = document.getElementById("pp"), seek = document.getElementById("seek"), info = document.getElementById("info");
+let idx = 0, playing = true, last = 0;
+function render(i) {
+  idx = ((i % FRAMES.length) + FRAMES.length) % FRAMES.length;
+  if (IS_HTML) screen.innerHTML = FRAMES[idx];
+  else screen.textContent = FRAMES[idx];
+  seek.value = idx;
+  info.textContent = (idx + 1) + " / " + FRAMES.length;
+}
+pp.onclick = () => { playing = !playing; pp.textContent = playing ? "❚❚" : "▶"; };
+seek.oninput = () => { render(Number(seek.value)); };
+function loop(now) {
+  requestAnimationFrame(loop);
+  if (playing && FRAMES.length > 1 && now - last >= 1000 / FPS) { last = now; render(idx + 1); }
+}
+render(0);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>`;
+  }
+
+  function renderCodeModal() {
+    if (!isShown(codeModal)) return;
+    if (codeVideoOpts) codeVideoOpts.hidden = !(mode === "video" && activeCodeTab === "live");
+    codeTabs.forEach((btn) => {
+      const active = btn.dataset.tab === activeCodeTab;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+
+    let code = "";
+    if (!getSourceSize()) {
+      code = "// Load a photo or video first to generate code.";
+    } else if (activeCodeTab === "txt") {
+      code = buildAsciiTextCode();
+    } else if (activeCodeTab === "html") {
+      code = buildColoredHtmlCode();
+    } else if (mode === "photo") {
+      code = buildLivePhotoHtml();
+    } else {
+      const useColor = codeColorChk ? codeColorChk.checked : true;
+      if (capturedFrames.length) {
+        code = buildLiveVideoHtml(capturedFrames, useColor);
+      } else {
+        const w = codeColsSel ? Number(codeColsSel.value) || 88 : 88;
+        const snap = sampleCurrentAscii(w, useColor);
+        const preview = useColor ? snap.htmlLines.join("\n") : snap.lines.join("\n");
+        code = buildLiveVideoHtml([preview], useColor);
+      }
+      if (codeCaptureStatus && !captureTimer) {
+        codeCaptureStatus.textContent = capturedFrames.length
+          ? `${capturedFrames.length} frames (${(capturedFrames.length / captureFps).toFixed(1)}s)`
+          : "1 frame preview — click Capture clip code for animation";
+      }
+    }
+
+    if (codeOutput) codeOutput.value = code;
+    if (codeMeta) {
+      const bytes = new Blob([code]).size;
+      codeMeta.textContent = `${currentExportName} · ${fmtBytes(bytes)}`;
+    }
+  }
+
+  function stopCodeCapture(updateView = true) {
+    if (captureTimer) {
+      clearInterval(captureTimer);
+      captureTimer = 0;
+    }
+    if (codeCaptureBtn) {
+      codeCaptureBtn.classList.remove("capturing");
+      codeCaptureBtn.textContent = "● Capture clip code";
+    }
+    if (updateView && isShown(codeModal)) renderCodeModal();
+  }
+
+  function toggleCodeCapture() {
+    if (captureTimer) { stopCodeCapture(true); return; }
+    if (mode !== "video" || !video) return;
+    capturedFrames = [];
+    const useColor = codeColorChk ? codeColorChk.checked : true;
+    const w = codeColsSel ? Number(codeColsSel.value) || 88 : 88;
+    if (video.paused) video.play().catch(() => {});
+    if (codeCaptureBtn) {
+      codeCaptureBtn.classList.add("capturing");
+      codeCaptureBtn.textContent = "■ Stop capture";
+    }
+    const grab = () => {
+      if (mode !== "video" || !video) { stopCodeCapture(false); return; }
+      processVideoFrame(false);
+      const snap = sampleCurrentAscii(w, useColor);
+      capturedFrames.push(useColor ? snap.htmlLines.join("\n") : snap.lines.join("\n"));
+      if (codeCaptureStatus) {
+        codeCaptureStatus.textContent = `Capturing… ${capturedFrames.length}/${MAX_CAPTURE_FRAMES} (${(capturedFrames.length / captureFps).toFixed(1)}s)`;
+      }
+      if (capturedFrames.length >= MAX_CAPTURE_FRAMES) stopCodeCapture(true);
+    };
+    grab();
+    captureTimer = setInterval(grab, Math.round(1000 / captureFps));
+  }
+
+  function openCodeModal(tab) {
+    if (!getSourceSize() || !codeModal) return;
+    if (tab) activeCodeTab = tab;
+    else if (activeCodeTab !== "txt" && activeCodeTab !== "html" && activeCodeTab !== "live") activeCodeTab = "txt";
+    setShown(codeModal, true);
+    pokeControls();
+    renderCodeModal();
+  }
+
+  function closeCodeModal() {
+    stopCodeCapture(false);
+    setShown(codeModal, false);
+    pokeControls();
+  }
+
+  if (photoCodeBtn) photoCodeBtn.addEventListener("click", () => openCodeModal());
+  if (vcCode) vcCode.addEventListener("click", () => openCodeModal());
+  if (codeClose) codeClose.addEventListener("click", closeCodeModal);
+  if (codeModal) codeModal.addEventListener("click", (e) => { if (e.target === codeModal) closeCodeModal(); });
+  codeTabs.forEach((btn) => btn.addEventListener("click", () => {
+    stopCodeCapture(false);
+    activeCodeTab = btn.dataset.tab;
+    renderCodeModal();
+  }));
+  if (codeCaptureBtn) codeCaptureBtn.addEventListener("click", toggleCodeCapture);
+  if (codeColorChk) codeColorChk.addEventListener("change", () => { capturedFrames = []; renderCodeModal(); });
+  if (codeColsSel) codeColsSel.addEventListener("change", () => { capturedFrames = []; renderCodeModal(); });
+  if (codeCopy) codeCopy.addEventListener("click", async () => {
+    if (!codeOutput) return;
+    try {
+      await navigator.clipboard.writeText(codeOutput.value);
+    } catch {
+      codeOutput.select();
+      document.execCommand("copy");
+    }
+    codeCopy.textContent = "✓ Copied!";
+    codeCopy.classList.add("copied");
+    setTimeout(() => {
+      codeCopy.textContent = "Copy code";
+      codeCopy.classList.remove("copied");
+    }, 1600);
+  });
+  if (codeDownload) codeDownload.addEventListener("click", () => {
+    if (!codeOutput) return;
+    const blob = new Blob([codeOutput.value], { type: currentExportMime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.download = currentExportName;
+    a.href = url;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  });
 
   // ---------- Set-up mode (press C): click left eye, right eye, chin ----------
   let calib = null;
-  const CALIB_STEPS = ["the centre of the eye on the <b>left</b> of the screen",
-                       "the centre of the eye on the <b>right</b> of the screen",
-                       "the <b>bottom of the chin</b>"];
+  const CALIB_STEPS = [
+    "the centre of the eye on the <b>left</b> of the screen",
+    "the centre of the eye on the <b>right</b> of the screen",
+    "the <b>bottom of the chin</b>",
+  ];
   function startCalib() {
-    if (!image) return;
+    if (!getSourceSize()) return;
     calib = { pts: [] };
-    startTime = performance.now() - 60000;   // skip the intro so the camera stands still
+    startTime = performance.now() - 60000;
     showToast(`Set-up 1/3: click ${CALIB_STEPS[0]}. <i>(Esc to cancel)</i>`);
   }
   function calibClick(x, y) {
-    // The camera is still during set-up, so screen → photo is a simple mapping.
+    const size = getSourceSize();
+    if (!size) return;
     calib.pts.push([(x - offsetX) / (cols * cellW), (y - offsetY) / (rows * cellH)]);
     const n = calib.pts.length;
     if (n < 3) { showToast(`Set-up ${n + 1}/3: click ${CALIB_STEPS[n]}.`); return; }
     const [[lx, ly], [rx, ry], [, chinY]] = calib.pts;
-    const dx = Math.abs(rx - lx), eyeY = (ly + ry) / 2, aspect = image.width / image.height;
+    const dx = Math.abs(rx - lx), eyeY = (ly + ry) / 2, aspect = size.w / size.h;
     const r3 = (v) => Math.round(v * 1000) / 1000;
     const ew = r3(dx * 0.45), eh = r3(dx * 0.45 * aspect * 0.42);
     const eyesSet = [{ x: r3(lx), y: r3(ly), w: ew, h: eh }, { x: r3(rx), y: r3(ry), w: ew, h: eh }];
     const faceSet = { x: r3((lx + rx) / 2), y: r3(eyeY + (chinY - eyeY) * 0.25), w: r3(dx), h: r3((chinY - eyeY) * 0.83) };
     settings = Object.assign({}, settings, { eyes: eyesSet, face: faceSet });
+    if (mode === "video") videoCalibrated = true;
     calib = null;
     build();
     const code = `eyes: [\n    ${JSON.stringify(eyesSet[0])},\n    ${JSON.stringify(eyesSet[1])}\n  ],\n  face: ${JSON.stringify(faceSet)},`
@@ -722,14 +1808,15 @@
 
   // ---------- Interaction ----------
   const setMouse = (x, y) => {
-    if (!mouse.active && mouse.presence < 0.05) { mouse.sx = x; mouse.sy = y; }  // no swoop in from far away
+    if (!mouse.active && mouse.presence < 0.05) { mouse.sx = x; mouse.sy = y; }
     mouse.x = x; mouse.y = y; mouse.active = true;
   };
-  window.addEventListener("pointermove", (e) => setMouse(e.clientX, e.clientY));
+  window.addEventListener("pointermove", (e) => { setMouse(e.clientX, e.clientY); pokeControls(); });
   document.addEventListener("pointerleave", () => { mouse.active = false; });
   window.addEventListener("blur", () => { mouse.active = false; });
   window.addEventListener("pointerdown", (e) => {
-    if (e.target.closest && e.target.closest("#welcome, #toast pre")) return;
+    pokeControls();
+    if (e.target.closest && e.target.closest("#welcome, #toast pre, #video-controls, #photo-code-btn, #code-modal")) return;
     if (calib && calib.done) { calib = null; showToast(""); return; }
     if (calib) { calibClick(e.clientX, e.clientY); return; }
     setMouse(e.clientX, e.clientY);
@@ -737,8 +1824,14 @@
   });
   window.addEventListener("keydown", (e) => {
     const k = e.key.toLowerCase();
+    if (isShown(codeModal)) {
+      if (k === "escape") closeCodeModal();
+      return;
+    }
+    if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA")) return;
+    pokeControls();
     if (k === "t") { theme = theme === "dark" ? "paper" : "dark"; localStorage.setItem("ascii-theme", theme); applyTheme(); }
-    if (k === "s") {   // save the current frame
+    if (k === "s") {
       const dpr = canvas.width / window.innerWidth;
       const out = document.createElement("canvas");
       out.width = Math.round(stage.w * dpr); out.height = Math.round(stage.h * dpr);
@@ -746,16 +1839,30 @@
       const a = document.createElement("a");
       a.download = "sam.animation.png"; a.href = out.toDataURL("image/png"); a.click();
     }
-    if (k === "r") startTime = performance.now();
+    if (k === "r") {
+      startTime = performance.now();
+      if (mode === "video" && video) { video.currentTime = 0; video.play().catch(() => {}); }
+    }
     if (k === "d") debug = !debug;
     if (k === "c") startCalib();
+    if (k === "k") openCodeModal();
+    if (k === " " && mode === "video") { e.preventDefault(); togglePlay(); }
+    if (k === "m" && mode === "video") toggleMute();
+    if (k === "b" && mode === "video") toggleBgMode();
+    if (k === "e" && mode === "video") toggleRecord();
+    if (e.key === "ArrowLeft" && mode === "video" && video) {
+      video.currentTime = Math.max(0, video.currentTime - 5);
+    }
+    if (e.key === "ArrowRight" && mode === "video" && video && Number.isFinite(video.duration)) {
+      video.currentTime = Math.min(video.duration, video.currentTime + 5);
+    }
     if (k === "escape" && calib) { calib = null; showToast(""); }
   });
   let resizeTimer;
   window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(build, 150); });
 
-  build();   // size the canvas right away, even before a photo is chosen
+  build();
   if (window.PORTRAIT_SRC) load(window.PORTRAIT_SRC);
-  else if (welcome) welcome.hidden = false;   // no photo yet: show the "choose a photo" screen
+  else setShown(welcome, true);
   requestAnimationFrame(frame);
 })();
