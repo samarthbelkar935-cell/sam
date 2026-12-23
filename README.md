@@ -95,6 +95,10 @@ In `sam.animation.js` you can also change:
 | `portrait.js` | Default settings, no media |
 | `tools/embed-photo.js` | Bakes a photo or short video into `my-portrait.js` |
 
-## License
+## License & Credits
 
 [MIT](LICENSE): free to use, change and share.
+
+- Copyright (c) 2026 Samarth Belkar (`sam.animation`)
+- Based on the open-source **Animated ASCII Portrait** project (MIT) — copyright notice kept in [LICENSE](LICENSE).
+- Save button component by **ilkhoeri** on Uiverse.io (`chilly-sloth-36`, MIT).

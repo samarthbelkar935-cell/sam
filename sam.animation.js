@@ -8,6 +8,8 @@
  * under the cursor, click ripples, and live WebM export for videos.
  *
  * Plain JavaScript, no libraries, no build step. MIT licensed.
+ * Copyright (c) 2026 Samarth Belkar (sam.animation)
+ * Copyright (c) 2026 Animated ASCII Portrait contributors
  */
 (() => {
   "use strict";
