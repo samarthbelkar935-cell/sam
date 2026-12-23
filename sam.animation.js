@@ -35,9 +35,14 @@
   let vibe = VIBES.includes(localStorage.getItem("ascii-vibe")) ? localStorage.getItem("ascii-vibe") : "original";
   const SVG_MUTE = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`;
   const SVG_SOUND = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`;
+  const SVG_FULL_ENTER = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>`;
+  const SVG_FULL_EXIT = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></svg>`;
   document.body.dataset.theme = theme;
   document.body.dataset.vibe = vibe;
   let mode = "none";       // "none" | "photo" | "video"
+  let portraitMode = localStorage.getItem("ascii-portrait-mode") === "1";
+  let rotation = 0;        // 0 | 90 | 180 | 270 degrees clockwise
+  let srcCrop = { sx: 0, sy: 0, sw: 1, sh: 1, aspect: 1 };
   let image = null;
   let video = null;
   let currentObjectUrl = null;
@@ -126,13 +131,58 @@
     Boolean(file && (file.type.startsWith("image/") || /\.(jpe?g|png|gif|webp|avif|bmp|svg)$/i.test(file.name || "")));
 
   const getSource = () => (mode === "video" ? video : mode === "photo" ? image : null);
-  const getSourceSize = () => {
+  const getRawSourceSize = () => {
     if (mode === "video" && video && video.videoWidth > 0 && video.videoHeight > 0) {
       return { w: video.videoWidth, h: video.videoHeight };
     }
     if (mode === "photo" && image) return { w: image.width, h: image.height };
     return null;
   };
+  const getSourceSize = () => {
+    const raw = getRawSourceSize();
+    if (!raw) return null;
+    return rotation === 90 || rotation === 270 ? { w: raw.h, h: raw.w } : raw;
+  };
+  const rotateNorm = (x, y) => {
+    if (rotation === 90) return [1 - y, x];
+    if (rotation === 180) return [1 - x, 1 - y];
+    if (rotation === 270) return [y, 1 - x];
+    return [x, y];
+  };
+  const unrotateNorm = (x, y) => {
+    if (rotation === 90) return [y, 1 - x];
+    if (rotation === 180) return [1 - x, 1 - y];
+    if (rotation === 270) return [1 - y, x];
+    return [x, y];
+  };
+  // Draw region [sx,sy,sw,sh] of the rotated source into [dx,dy,dw,dh] on targetCtx.
+  function drawSourceRegion(targetCtx, src, sx, sy, sw, sh, dx, dy, dw, dh) {
+    const raw = getRawSourceSize();
+    if (!raw || !src) return;
+    if (rotation === 0) {
+      targetCtx.drawImage(src, sx, sy, sw, sh, dx, dy, dw, dh);
+      return;
+    }
+    targetCtx.save();
+    targetCtx.beginPath();
+    targetCtx.rect(dx, dy, dw, dh);
+    targetCtx.clip();
+    const scaleX = dw / sw, scaleY = dh / sh;
+    targetCtx.translate(dx - sx * scaleX, dy - sy * scaleY);
+    targetCtx.scale(scaleX, scaleY);
+    if (rotation === 90) {
+      targetCtx.translate(raw.h, 0);
+      targetCtx.rotate(Math.PI / 2);
+    } else if (rotation === 180) {
+      targetCtx.translate(raw.w, raw.h);
+      targetCtx.rotate(Math.PI);
+    } else if (rotation === 270) {
+      targetCtx.translate(0, raw.w);
+      targetCtx.rotate(-Math.PI / 2);
+    }
+    targetCtx.drawImage(src, 0, 0, raw.w, raw.h);
+    targetCtx.restore();
+  }
 
   // Is point (x, y) inside the polygon [[x, y], ...]?
   const pointInPoly = (x, y, poly) => {
@@ -176,7 +226,8 @@
     const { lum, R, G, B } = cell;
     const dark = theme === "dark";
     const n = clamp(((dark ? lum : 1 - lum) - 0.04) / 0.92, 0, 1);
-    const ink = (0.2 + 0.8 * Math.pow(n, 0.85)) * (0.45 + 0.55 * cell.fade);
+    const focusScale = portraitMode && cell.focus !== undefined ? (0.36 + 0.64 * cell.focus) : 1;
+    const ink = (0.2 + 0.8 * Math.pow(n, 0.85)) * (0.45 + 0.55 * cell.fade) * focusScale;
     cell.ink = ink;
     cell.ch = cell.wisp || RAMP[clamp(Math.round(ink * (RAMP.length - 1)), 0, RAMP.length - 1)];
 
@@ -360,6 +411,56 @@
     }
   }
 
+  // Compute 9:16 vertical crop when Portrait mode is active, or full source otherwise.
+  function computeCrop(size) {
+    if (!portraitMode) {
+      return { sx: 0, sy: 0, sw: size.w, sh: size.h, aspect: size.w / size.h };
+    }
+    const targetAspect = 9 / 16;
+    const fullAspect = size.w / size.h;
+    const hasFaceFocus = settings.face && (mode === "photo" || videoCalibrated);
+    const [rfx, rfy] = hasFaceFocus ? rotateNorm(settings.face.x, settings.face.y) : [0.5, 0.44];
+    const fx = clamp(rfx, 0, 1);
+    const fy = clamp(rfy, 0, 1);
+    if (fullAspect > targetAspect) {
+      const sh = size.h;
+      const sw = Math.max(1, Math.round(sh * targetAspect));
+      const sx = clamp(Math.round(fx * size.w - sw / 2), 0, Math.max(0, size.w - sw));
+      return { sx, sy: 0, sw, sh, aspect: sw / sh };
+    }
+    const sw = size.w;
+    const sh = Math.max(1, Math.round(sw / targetAspect));
+    const sy = clamp(Math.round(fy * size.h - sh / 2), 0, Math.max(0, size.h - sh));
+    return { sx: 0, sy, sw, sh, aspect: sw / sh };
+  }
+  const toCropCoord = (nx, ny, size) => {
+    const [rx, ry] = rotateNorm(nx, ny);
+    return [
+      (rx * size.w - srcCrop.sx) / srcCrop.sw,
+      (ry * size.h - srcCrop.sy) / srcCrop.sh,
+    ];
+  };
+  const fromCropCoord = (cx, cy, size) => {
+    const rx = (srcCrop.sx + cx * srcCrop.sw) / size.w;
+    const ry = (srcCrop.sy + cy * srcCrop.sh) / size.h;
+    return unrotateNorm(rx, ry);
+  };
+  const cropFaceSettings = (size) => {
+    const f = settings.face || { x: 0.5, y: 0.35, w: 0.22, h: 0.28 };
+    const [fx, fy] = toCropCoord(f.x, f.y, size);
+    const quarter = rotation === 90 || rotation === 270;
+    const fw = quarter ? f.h : f.w;
+    const fh = quarter ? f.w : f.h;
+    return {
+      x: fx,
+      y: fy,
+      w: (fw * size.w) / srcCrop.sw,
+      h: (fh * size.h) / srcCrop.sh,
+    };
+  };
+  const subjectFocus = (u, v, fcx, fcy, rw, rh) =>
+    1 - smooth(0.62, 1.38, Math.hypot((u - fcx) / rw, (v - fcy) / rh));
+
   // ---------- Layout: the portrait/video framed inside the window ----------
   function build() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -372,11 +473,16 @@
     const size = getSourceSize();
     if (!size) return;
 
-    const imgAspect = size.w / size.h;
+    srcCrop = computeCrop(size);
+    const imgAspect = srcCrop.aspect;
     const isVideo = mode === "video";
     let portraitH;
-    if (isVideo) {
-      // Fit video cleanly inside the viewport (leaving room below for controls bar).
+    if (portraitMode) {
+      const availH = Math.max(220, stage.h - (isVideo ? 130 : 90));
+      portraitH = Math.min(availH, (stage.w * 0.9) / imgAspect);
+      rows = clamp(Math.round(portraitH / CHAR_SIZE), 40, isVideo ? 108 : 130);
+      cols = Math.max(30, Math.round((rows * imgAspect) / CHAR_ASPECT));
+    } else if (isVideo) {
       const availH = Math.max(200, stage.h - 24);
       portraitH = Math.min(availH * 0.94, (stage.w * 0.96) / imgAspect);
       rows = clamp(Math.round(portraitH / CHAR_SIZE), 32, 110);
@@ -397,9 +503,11 @@
     cellH = portraitH / rows;
     cellW = cellH * CHAR_ASPECT;
     offsetX = stage.x + (stage.w - cols * cellW) / 2;
-    offsetY = isVideo
-      ? stage.y + (stage.h - rows * cellH) / 2 - 12
-      : (W >= H ? stage.y + stage.h * 0.04 : stage.y + (stage.h - rows * cellH) / 2);
+    offsetY = portraitMode
+      ? stage.y + (stage.h - rows * cellH) / 2 + (isVideo ? -6 : 6)
+      : isVideo
+        ? stage.y + (stage.h - rows * cellH) / 2 - 12
+        : (W >= H ? stage.y + stage.h * 0.04 : stage.y + (stage.h - rows * cellH) / 2);
     mouseRadius = Math.max(100, stage.h * 0.16);
 
     off.width = cols;
@@ -436,8 +544,9 @@
   }
 
   function buildPhoto() {
+    const size = getSourceSize();
     octx.clearRect(0, 0, cols, rows);
-    octx.drawImage(image, 0, 0, cols, rows);
+    drawSourceRegion(octx, image, srcCrop.sx, srcCrop.sy, srcCrop.sw, srcCrop.sh, 0, 0, cols, rows);
     const px = octx.getImageData(0, 0, cols, rows).data;
     const total = cols * rows;
     for (let i = 0; i < total; i++) {
@@ -448,8 +557,14 @@
     computeBgMask(px);
     const bgAt = (c, r) => c < 0 || r < 0 || c >= cols || r >= rows ? r < rows : bgMask[r * cols + c];
 
-    const hand = settings.hand && settings.hand.length > 2 ? settings.hand : null;
-    const fingers = (settings.fingers || []).map((line) => line.map(([x, y]) => [x * cols, y * rows]));
+    const hand = settings.hand && settings.hand.length > 2
+      ? settings.hand.map(([x, y]) => toCropCoord(x, y, size))
+      : null;
+    const bodyPolys = (settings.body || []).map((poly) => poly.map(([x, y]) => toCropCoord(x, y, size)));
+    const fingers = (settings.fingers || []).map((line) => line.map(([x, y]) => {
+      const [cx, cy] = toCropCoord(x, y, size);
+      return [cx * cols, cy * rows];
+    }));
     const distToLine = (c, r, pts) => {
       let best = 1e9, bestU = 0, totalLen = 0, run = 0;
       for (let i = 1; i < pts.length; i++) totalLen += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
@@ -464,8 +579,10 @@
       return [best, bestU];
     };
 
-    const face = settings.face || { x: 0.5, y: 0.35, w: 0.22, h: 0.28 };
+    const face = cropFaceSettings(size);
     const fcx = face.x * cols, fcy = face.y * rows;
+    const focX = settings.eyes?.length ? face.x : 0.5;
+    const focY = settings.eyes?.length ? face.y + 0.06 : 0.45;
     cells = [];
     grid = Array.from({ length: rows }, () => new Array(cols).fill(null));
 
@@ -477,14 +594,15 @@
         const R = px[i], G = px[i + 1], B = px[i + 2];
         const base = lumBuf[idx];
         const detail = base - localMeanSat(c, r);
-        const inHand = hand && pointInPoly(c / cols, r / rows, hand);
+        const u = c / cols, v = r / rows;
+        const inHand = hand && pointInPoly(u, v, hand);
         const lum = clamp(base + detail * 1.6, 0, 1);
 
-        const cell = { c, r, R, G, B, lum, visible: true };
-        const fd = Math.hypot((c - fcx) / (face.w * cols), (r - fcy) / (face.h * rows));
-        const onBody = (settings.body || []).some((poly) => pointInPoly(c / cols, r / rows, poly));
+        const cell = { c, r, R, G, B, lum, visible: true, focus: subjectFocus(u, v, focX, focY, 0.46, 0.58) };
+        const fd = Math.hypot((c - fcx) / Math.max(1, face.w * cols), (r - fcy) / Math.max(1, face.h * rows));
+        const onBody = bodyPolys.some((poly) => pointInPoly(u, v, poly));
         cell.hair = fd > 1 && lum < 0.33 && !onBody ? clamp((fd - 1) * 1.4, 0, 1) * smooth(fcy - face.h * rows, rows * 0.7, r) : 0;
-        cell.body = r / rows;
+        cell.body = v;
         cell.delay = 0.4 + clamp(fd / 3.2, 0, 1) * (REVEAL_SECONDS - 1.2) + hash(c, r) * 0.6;
         cell.seed = hash(r, c, 7);
         if (inHand && fingers.length) {
@@ -550,23 +668,29 @@
   }
 
   function buildVideoPool() {
-    const face = settings.face || { x: 0.5, y: 0.45, w: 0.22, h: 0.28 };
+    const size = getSourceSize();
+    const face = cropFaceSettings(size);
     const fcx = face.x * cols, fcy = face.y * rows;
+    const focX = videoCalibrated ? face.x : 0.5;
+    const focY = videoCalibrated ? face.y + 0.06 : 0.45;
+    const bodyPolys = (settings.body || []).map((poly) => poly.map(([x, y]) => toCropCoord(x, y, size)));
     const cx = cols * 0.5, cy = rows * 0.5;
     cells = [];
     grid = Array.from({ length: rows }, () => new Array(cols).fill(null));
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
-        const fd = Math.hypot((c - fcx) / (face.w * cols), (r - fcy) / (face.h * rows));
+        const u = c / cols, v = r / rows;
+        const fd = Math.hypot((c - fcx) / Math.max(1, face.w * cols), (r - fcy) / Math.max(1, face.h * rows));
         const cd = Math.hypot((c - cx) / (cols * 0.5), (r - cy) / (rows * 0.5));
         const strand = Math.floor((c + Math.sin(r * 0.08) * 2.5) / 1.5);
-        const windSide = smooth(face.x - 0.05, face.x + 0.3, c / cols);
+        const windSide = smooth(face.x - 0.05, face.x + 0.3, u);
         const cell = {
           c, r, R: 0, G: 0, B: 0, lum: 0, fade: 1, ink: 0, ch: " ", color: "#000",
           visible: false,
-          body: r / rows,
+          focus: subjectFocus(u, v, focX, focY, 0.46, 0.58),
+          body: v,
           fd,
-          onBody: (settings.body || []).some((poly) => pointInPoly(c / cols, r / rows, poly)),
+          onBody: bodyPolys.some((poly) => pointInPoly(u, v, poly)),
           hair: 0,
           strand,
           sPhase: hash(strand, 1) * 6.283,
@@ -591,7 +715,7 @@
     videoFrameDirty = false;
 
     octx.clearRect(0, 0, cols, rows);
-    octx.drawImage(video, 0, 0, cols, rows);
+    drawSourceRegion(octx, video, srcCrop.sx, srcCrop.sy, srcCrop.sw, srcCrop.sh, 0, 0, cols, rows);
     const px = octx.getImageData(0, 0, cols, rows).data;
     const total = cols * rows;
 
@@ -684,7 +808,7 @@
     const hi = document.createElement("canvas");
     hi.width = w; hi.height = h;
     const hctx = hi.getContext("2d", { willReadFrequently: true });
-    hctx.drawImage(image, 0, 0, w, h);
+    drawSourceRegion(hctx, image, srcCrop.sx, srcCrop.sy, srcCrop.sw, srcCrop.sh, 0, 0, w, h);
     const d = hctx.getImageData(0, 0, w, h).data;
     const dark = new Uint8Array(w * h);
     for (let i = 0; i < w * h; i++) {
@@ -747,7 +871,7 @@
     document.body.dataset.theme = theme;
     document.body.dataset.vibe = vibe;
     const themeLbl = document.getElementById("hud-theme-label");
-    if (themeLbl) themeLbl.textContent = theme === "dark" ? "Dark" : "Paper";
+    if (themeLbl) themeLbl.textContent = theme === "dark" ? "dark" : "paper";
     for (const cell of cells) {
       if (cell.visible === false) continue;
       styleCell(cell);
@@ -760,8 +884,16 @@
 
   // Collect the cells inside each eye so we can blink and move the pupils.
   function buildEyes() {
+    const size = getSourceSize();
+    if (!size) { eyes = []; return; }
+    const quarter = rotation === 90 || rotation === 270;
     eyes = (settings.eyes || []).map((e) => {
-      const cx = e.x * cols, cy = e.y * rows, rx = (e.w * cols) / 2, ry = Math.max((e.h * rows) / 2, 1.5);
+      const [nx, ny] = toCropCoord(e.x, e.y, size);
+      const cx = nx * cols, cy = ny * rows;
+      const ew = quarter ? e.h : e.w;
+      const eh = quarter ? e.w : e.h;
+      const rx = ((ew * size.w) / srcCrop.sw) * cols / 2;
+      const ry = Math.max(((eh * size.h) / srcCrop.sh) * rows / 2, 1.5);
       const list = [];
       for (let r = Math.floor(cy - ry); r <= Math.ceil(cy + ry); r++) {
         for (let c = Math.floor(cx - rx); c <= Math.ceil(cx + rx); c++) {
@@ -881,6 +1013,7 @@
       const p = (t - cell.delay) / revealSpan;
       if (p <= 0) continue;
       let ch = cell.ch, color = cell.color, alpha = cell.fade;
+      if (portraitMode && cell.focus !== undefined) alpha *= (0.34 + 0.66 * cell.focus);
       if (p < 1) {
         alpha *= p;
         ch = SCRAMBLE[(Math.floor(t * 30 + cell.seed * 100)) % SCRAMBLE.length];
@@ -968,35 +1101,63 @@
     }
     ctx.globalAlpha = 1;
 
+    if (portraitMode && cols && rows) {
+      const fx0 = offsetX - 8, fy0 = offsetY - 8;
+      const fw = cols * cellW + 16, fh = rows * cellH + 16;
+      const arm = Math.min(24, fw * 0.09);
+      ctx.save();
+      ctx.strokeStyle = dark ? "rgba(255,255,255,0.22)" : "rgba(20,20,28,0.22)";
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.roundRect(fx0, fy0, fw, fh, 6);
+      ctx.stroke();
+      ctx.strokeStyle = getComputedStyle(document.body).getPropertyValue("--accent").trim() || (dark ? "#fff" : "#111");
+      ctx.globalAlpha = 0.78;
+      ctx.lineWidth = 1.75;
+      ctx.beginPath();
+      // Top-left, top-right, bottom-left, bottom-right reticle ticks
+      ctx.moveTo(fx0, fy0 + arm); ctx.lineTo(fx0, fy0 + 4); ctx.quadraticCurveTo(fx0, fy0, fx0 + 4, fy0); ctx.lineTo(fx0 + arm, fy0);
+      ctx.moveTo(fx0 + fw - arm, fy0); ctx.lineTo(fx0 + fw - 4, fy0); ctx.quadraticCurveTo(fx0 + fw, fy0, fx0 + fw, fy0 + 4); ctx.lineTo(fx0 + fw, fy0 + arm);
+      ctx.moveTo(fx0, fy0 + fh - arm); ctx.lineTo(fx0, fy0 + fh - 4); ctx.quadraticCurveTo(fx0, fy0 + fh, fx0 + 4, fy0 + fh); ctx.lineTo(fx0 + arm, fy0 + fh);
+      ctx.moveTo(fx0 + fw - arm, fy0 + fh); ctx.lineTo(fx0 + fw - 4, fy0 + fh); ctx.quadraticCurveTo(fx0 + fw, fy0 + fh, fx0 + fw, fy0 + fh - 4); ctx.lineTo(fx0 + fw, fy0 + fh - arm);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     if (debug) {
       const src = getSource();
+      const size = getSourceSize();
       if (src) {
         ctx.globalAlpha = 0.4;
-        ctx.drawImage(src, offsetX, offsetY, cols * cellW, rows * cellH);
+        drawSourceRegion(ctx, src, srcCrop.sx, srcCrop.sy, srcCrop.sw, srcCrop.sh, offsetX, offsetY, cols * cellW, rows * cellH);
         ctx.globalAlpha = 1;
       }
-      ctx.strokeStyle = "lime"; ctx.lineWidth = 1;
-      const f = settings.face || {};
-      ctx.beginPath();
-      if (f.x !== undefined) {
+      if (size) {
+        ctx.strokeStyle = "lime"; ctx.lineWidth = 1;
+        const f = cropFaceSettings(size);
+        ctx.beginPath();
         ctx.ellipse(offsetX + f.x * cols * cellW, offsetY + f.y * rows * cellH, f.w * cols * cellW, f.h * rows * cellH, 0, 0, 6.29);
+        for (const e of eyes) {
+          ctx.moveTo(offsetX + (e.cx + e.rx) * cellW, offsetY + e.cy * cellH);
+          ctx.ellipse(offsetX + e.cx * cellW, offsetY + e.cy * cellH, e.rx * cellW, e.ry * cellH, 0, 0, 6.29);
+        }
+        const mapPt = (hx, hy) => {
+          const [cx, cy] = toCropCoord(hx, hy, size);
+          return [offsetX + cx * cols * cellW, offsetY + cy * rows * cellH];
+        };
+        for (const poly of settings.body || []) {
+          poly.forEach(([hx, hy], i) => { const [px, py] = mapPt(hx, hy); ctx[i ? "lineTo" : "moveTo"](px, py); });
+          ctx.closePath();
+        }
+        for (const line of settings.fingers || []) {
+          line.forEach(([hx, hy], i) => { const [px, py] = mapPt(hx, hy); ctx[i ? "lineTo" : "moveTo"](px, py); });
+        }
+        if (settings.hand && settings.hand.length) {
+          settings.hand.forEach(([hx, hy], i) => { const [px, py] = mapPt(hx, hy); ctx[i ? "lineTo" : "moveTo"](px, py); });
+          ctx.closePath();
+        }
+        ctx.stroke();
       }
-      for (const e of eyes) {
-        ctx.moveTo(offsetX + (e.cx + e.rx) * cellW, offsetY + e.cy * cellH);
-        ctx.ellipse(offsetX + e.cx * cellW, offsetY + e.cy * cellH, e.rx * cellW, e.ry * cellH, 0, 0, 6.29);
-      }
-      for (const poly of settings.body || []) {
-        poly.forEach(([hx, hy], i) => ctx[i ? "lineTo" : "moveTo"](offsetX + hx * cols * cellW, offsetY + hy * rows * cellH));
-        ctx.closePath();
-      }
-      for (const line of settings.fingers || []) {
-        line.forEach(([hx, hy], i) => ctx[i ? "lineTo" : "moveTo"](offsetX + hx * cols * cellW, offsetY + hy * rows * cellH));
-      }
-      if (settings.hand && settings.hand.length) {
-        settings.hand.forEach(([hx, hy], i) => ctx[i ? "lineTo" : "moveTo"](offsetX + hx * cols * cellW, offsetY + hy * rows * cellH));
-        ctx.closePath();
-      }
-      ctx.stroke();
     }
     ctx.restore();
 
@@ -1120,6 +1281,7 @@
     eyes = [];
     calib = null;
     videoCalibrated = false;
+    rotation = 0;
     bgAutoDetected = false;
     toneInitialized = false;
     capturedFrames = [];
@@ -1127,6 +1289,7 @@
     if (vcBar) { setShown(vcBar, false); vcBar.classList.remove("is-idle"); }
     if (topHud) { setShown(topHud, false); topHud.classList.remove("is-idle"); }
     setShown(photoCodeBtn, false);
+    if (typeof updateRotateButton === "function") updateRotateButton();
     lastShownTime = "";
     lastSeekVal = -1;
   }
@@ -1137,13 +1300,14 @@
     const img = new Image();
     img.onload = () => {
       mode = "photo";
+      document.body.dataset.mode = "photo";
       image = img;
       if (newSettings) settings = newSettings;
       startTime = performance.now();
       build();
       setShown(aurora, false);
       setShown(topHud, true);
-      if (hudMode) hudMode.textContent = "PHOTO";
+      updateModeBadge();
       setShown(photoCodeBtn, true);
     };
     img.onerror = () => {
@@ -1176,12 +1340,13 @@
     v.addEventListener("loadeddata", () => {
       if (video !== v) return;
       mode = "video";
+      document.body.dataset.mode = "video";
       if (newSettings) settings = newSettings;
       startTime = performance.now();
       build();
       setShown(aurora, false);
       setShown(topHud, true);
-      if (hudMode) hudMode.textContent = "VIDEO";
+      updateModeBadge();
       setShown(vcBar, true);
       updateVideoButtons();
       pokeControls();
@@ -1221,10 +1386,85 @@
   const aurora = document.getElementById("aurora");
   const topHud = document.getElementById("top-hud");
   const hudMode = document.getElementById("hud-mode");
+  const hudRotate = document.getElementById("hud-rotate");
+  const hudRotateLabel = document.getElementById("hud-rotate-label");
+  const hudPortrait = document.getElementById("hud-portrait");
   const hudTheme = document.getElementById("hud-theme");
+  const hudFullscreen = document.getElementById("hud-fullscreen");
   const hudPicker = document.getElementById("hud-picker");
   const vibeChips = Array.from(document.querySelectorAll(".vibe-chip"));
   const dropOverlay = document.getElementById("drop-overlay");
+
+  function updateRotateButton() {
+    if (hudRotate) {
+      hudRotate.classList.toggle("active", rotation !== 0);
+      hudRotate.title = `Rotate 90° clockwise ( ] / [ ) · now ${rotation}°`;
+    }
+    if (hudRotateLabel) {
+      hudRotateLabel.textContent = `${rotation}°`;
+      hudRotateLabel.hidden = rotation === 0;
+    }
+  }
+  function rotateBy(delta) {
+    if (!getRawSourceSize()) return;
+    rotation = (((rotation + delta) % 360) + 360) % 360;
+    updateRotateButton();
+    build();
+    if (isShown(codeModal)) renderCodeModal();
+    showToast(`Rotated <b>${rotation}°</b>`, 1500);
+  }
+  if (hudRotate) hudRotate.addEventListener("click", () => rotateBy(90));
+  updateRotateButton();
+
+  function updateFullscreenButton() {
+    const isFull = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+    if (hudFullscreen) {
+      hudFullscreen.innerHTML = isFull ? SVG_FULL_EXIT : SVG_FULL_ENTER;
+      hudFullscreen.classList.toggle("active", isFull);
+      hudFullscreen.setAttribute("aria-pressed", isFull ? "true" : "false");
+      hudFullscreen.title = isFull ? "Exit fullscreen (F / Esc)" : "Enter fullscreen (F)";
+    }
+  }
+  function toggleFullscreen() {
+    const docEl = document.documentElement;
+    const isFull = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+    if (!isFull) {
+      const req = docEl.requestFullscreen || docEl.webkitRequestFullscreen;
+      if (req) req.call(docEl).catch(() => showToast("Fullscreen was blocked by this browser.", 2500));
+      else showToast("Fullscreen is not supported in this browser.", 2500);
+    } else {
+      const exit = document.exitFullscreen || document.webkitExitFullscreen;
+      if (exit) exit.call(document).catch(() => {});
+    }
+  }
+  if (hudFullscreen) hudFullscreen.addEventListener("click", toggleFullscreen);
+  document.addEventListener("fullscreenchange", () => { updateFullscreenButton(); setTimeout(build, 80); });
+  document.addEventListener("webkitfullscreenchange", () => { updateFullscreenButton(); setTimeout(build, 80); });
+  updateFullscreenButton();
+
+  function updateModeBadge() {
+    if (hudMode) {
+      const base = mode === "video" ? "VIDEO" : "PHOTO";
+      hudMode.textContent = portraitMode ? `${base} · 9:16` : base;
+    }
+    if (hudPortrait) {
+      hudPortrait.classList.toggle("active", portraitMode);
+      hudPortrait.setAttribute("aria-pressed", portraitMode ? "true" : "false");
+    }
+    document.body.dataset.portrait = portraitMode ? "on" : "off";
+  }
+  function togglePortraitMode() {
+    portraitMode = !portraitMode;
+    localStorage.setItem("ascii-portrait-mode", portraitMode ? "1" : "0");
+    updateModeBadge();
+    if (getSourceSize()) {
+      build();
+      if (isShown(codeModal)) renderCodeModal();
+    }
+    showToast(portraitMode ? "<b>Portrait mode</b> on · 9:16 + depth focus" : "<b>Portrait mode</b> off · full frame", 2000);
+  }
+  if (hudPortrait) hudPortrait.addEventListener("click", togglePortraitMode);
+  updateModeBadge();
   const toast = document.getElementById("toast");
   const showToast = (html, autoHideMs = 0) => {
     clearTimeout(toastTimer);
@@ -1343,9 +1583,22 @@
     }
   }
 
+  function savePngFrame() {
+    if (!getSourceSize()) return;
+    const dpr = canvas.width / window.innerWidth;
+    const out = document.createElement("canvas");
+    out.width = Math.round(stage.w * dpr); out.height = Math.round(stage.h * dpr);
+    out.getContext("2d").drawImage(canvas, stage.x * dpr, stage.y * dpr, out.width, out.height, 0, 0, out.width, out.height);
+    const a = document.createElement("a");
+    a.download = "sam.animation.png"; a.href = out.toDataURL("image/png"); a.click();
+    showToast("Saved <b>sam.animation.png</b>", 2000);
+  }
+  const hudSave = document.getElementById("hud-save");
+  if (hudSave) hudSave.addEventListener("click", savePngFrame);
+
   function updateBgButton() {
     if (!vcBg) return;
-    vcBg.textContent = bgMode === "auto" ? "BG: Cutout" : "BG: Full";
+    vcBg.textContent = bgMode === "auto" ? "bg: cutout" : "bg: full";
     vcBg.classList.toggle("active", bgMode === "auto");
   }
 
@@ -1474,12 +1727,12 @@
       }
       recChunks = [];
       recorder = null;
-      if (vcRecord) { vcRecord.classList.remove("recording"); vcRecord.innerHTML = `<span class="rec-dot"></span><span>Rec</span>`; }
+      if (vcRecord) { vcRecord.classList.remove("recording"); vcRecord.innerHTML = `<span class="rec-dot"></span><span>rec</span>`; }
       pokeControls();
     };
     recorder.start(250);
     if (video.paused) video.play().catch(() => {});
-    if (vcRecord) { vcRecord.classList.add("recording"); vcRecord.innerHTML = `<span class="rec-dot"></span><span>Stop</span>`; }
+    if (vcRecord) { vcRecord.classList.add("recording"); vcRecord.innerHTML = `<span class="rec-dot"></span><span>stop</span>`; }
     pokeControls();
     showToast("Recording ASCII video… click <b>■ Stop</b> (or press <b>E</b>) to save WebM.");
   }
@@ -1790,7 +2043,7 @@ requestAnimationFrame(loop);
     }
     if (codeCaptureBtn) {
       codeCaptureBtn.classList.remove("capturing");
-      codeCaptureBtn.innerHTML = `<span class="rec-dot"></span><span>Capture clip code</span>`;
+      codeCaptureBtn.innerHTML = `<span class="rec-dot"></span><span>capture clip</span>`;
     }
     if (updateView && isShown(codeModal)) renderCodeModal();
   }
@@ -1804,7 +2057,7 @@ requestAnimationFrame(loop);
     if (video.paused) video.play().catch(() => {});
     if (codeCaptureBtn) {
       codeCaptureBtn.classList.add("capturing");
-      codeCaptureBtn.innerHTML = `<span class="rec-dot"></span><span>Stop capture</span>`;
+      codeCaptureBtn.innerHTML = `<span class="rec-dot"></span><span>stop capture</span>`;
     }
     const grab = () => {
       if (mode !== "video" || !video) { stopCodeCapture(false); return; }
@@ -1855,10 +2108,10 @@ requestAnimationFrame(loop);
       codeOutput.select();
       document.execCommand("copy");
     }
-    codeCopy.textContent = "✓ Copied!";
+    codeCopy.textContent = "copied";
     codeCopy.classList.add("copied");
     setTimeout(() => {
-      codeCopy.textContent = "Copy code";
+      codeCopy.textContent = "copy";
       codeCopy.classList.remove("copied");
     }, 1600);
   });
@@ -1889,7 +2142,8 @@ requestAnimationFrame(loop);
   function calibClick(x, y) {
     const size = getSourceSize();
     if (!size) return;
-    calib.pts.push([(x - offsetX) / (cols * cellW), (y - offsetY) / (rows * cellH)]);
+    const [nx, ny] = fromCropCoord((x - offsetX) / (cols * cellW), (y - offsetY) / (rows * cellH), size);
+    calib.pts.push([nx, ny]);
     const n = calib.pts.length;
     if (n < 3) { showToast(`Set-up ${n + 1}/3: click ${CALIB_STEPS[n]}.`); return; }
     const [[lx, ly], [rx, ry], [, chinY]] = calib.pts;
@@ -1937,14 +2191,11 @@ requestAnimationFrame(loop);
     pokeControls();
     if (k === "t") { theme = theme === "dark" ? "paper" : "dark"; localStorage.setItem("ascii-theme", theme); applyTheme(); }
     if (k === "v") cycleVibe();
-    if (k === "s") {
-      const dpr = canvas.width / window.innerWidth;
-      const out = document.createElement("canvas");
-      out.width = Math.round(stage.w * dpr); out.height = Math.round(stage.h * dpr);
-      out.getContext("2d").drawImage(canvas, stage.x * dpr, stage.y * dpr, out.width, out.height, 0, 0, out.width, out.height);
-      const a = document.createElement("a");
-      a.download = "sam.animation.png"; a.href = out.toDataURL("image/png"); a.click();
-    }
+    if (k === "p") togglePortraitMode();
+    if (k === "f") toggleFullscreen();
+    if (e.key === "]") rotateBy(90);
+    if (e.key === "[") rotateBy(-90);
+    if (k === "s") savePngFrame();
     if (k === "r") {
       startTime = performance.now();
       if (mode === "video" && video) { video.currentTime = 0; video.play().catch(() => {}); }
@@ -1968,9 +2219,9 @@ requestAnimationFrame(loop);
   window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(build, 150); });
 
   const initThemeLbl = document.getElementById("hud-theme-label");
-  if (initThemeLbl) initThemeLbl.textContent = theme === "dark" ? "Dark" : "Paper";
+  if (initThemeLbl) initThemeLbl.textContent = theme === "dark" ? "dark" : "paper";
   build();
   if (window.PORTRAIT_SRC) load(window.PORTRAIT_SRC);
-  else { setShown(welcome, true); setShown(aurora, true); }
+  else setShown(welcome, true);
   requestAnimationFrame(frame);
 })();

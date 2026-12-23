@@ -47,6 +47,9 @@ Browsers can't read the pixels of a local file on their own, so a tiny script ba
 | `K` | Open **Export Code** (`</> Code`) to copy/download ASCII text, colored HTML, or standalone animated HTML code |
 | `C` | Set-up: click eyes and chin (photos, or stationary videos) |
 | `D` | Show the original photo/video and all settings as green shapes |
+| `]` / `[` | Rotate the photo or video **90° clockwise / counter-clockwise** (`0°`, `90°`, `180°`, `270°`, ASCII text stays upright!) |
+| `F` | Toggle **Fullscreen** mode |
+| `P` | Toggle **Portrait Mode** (`9:16` vertical framing + subject bokeh depth focus + viewfinder brackets; works on photos, videos & exports!) |
 | `V` | Cycle **Vibe** colorways: **OG**, **Cyber**, **Matrix**, **Sunset**, **Mono** (works live on photos, videos & exports!) |
 | `T` | Switch between dark (colour on black) and paper (colour ink on white) |
 | `S` | Save the current frame as `sam.animation.png` |
