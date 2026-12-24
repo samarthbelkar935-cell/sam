@@ -106,10 +106,12 @@
     x: Math.random(), y: Math.random(), s: 0.2 + Math.random() * 0.8, p: Math.random() * 6.28,
   }));
 
-  // Video recording state
+  // Video recording & audio state
   let recorder = null;
   let recChunks = [];
   let isSeeking = false;
+  const savedVol = parseFloat(localStorage.getItem("ascii-volume"));
+  let lastVolume = Number.isFinite(savedVol) ? Math.max(0.05, Math.min(1, savedVol)) : 1;
 
   // ---------- Helpers ----------
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -1334,8 +1336,10 @@
     const v = document.createElement("video");
     v.src = src;
     v.playsInline = true;
+    v.setAttribute("playsinline", "");
     v.loop = true;
-    v.muted = true;
+    v.muted = false;
+    v.volume = lastVolume;
     v.preload = "auto";
     if (!isObjectUrl && /^https?:/i.test(src)) v.crossOrigin = "anonymous";
 
@@ -1354,8 +1358,15 @@
       pokeControls();
       scheduleVideoFrameCallback();
       v.play().catch(() => {
-        showToast("Video loaded. Click <b>▶</b> or press <b>Space</b> to play.", 6000);
+        // Browser blocked unmuted autoplay (e.g. auto-loaded embedded video): retry muted cleanly.
+        v.muted = true;
         updateVideoButtons();
+        v.play().then(() => {
+          showToast("Audio muted by browser · click sound icon or press <b>M</b> to listen.", 5000);
+        }).catch(() => {
+          showToast("Video loaded. Click <b>▶</b> or press <b>Space</b> to play.", 6000);
+          updateVideoButtons();
+        });
       });
     }, { once: true });
 
@@ -1565,10 +1576,32 @@
   const vcTime = document.getElementById("vc-time");
   const vcSeek = document.getElementById("vc-seek");
   const vcMute = document.getElementById("vc-mute");
+  const vcVolume = document.getElementById("vc-volume");
   const vcLoop = document.getElementById("vc-loop");
   const vcSpeed = document.getElementById("vc-speed");
   const vcBg = document.getElementById("vc-bg");
   const vcRecord = document.getElementById("vc-record");
+
+  function syncVolumeSlider() {
+    if (!vcVolume || !video) return;
+    const pct = video.muted ? 0 : Math.round(video.volume * 100);
+    vcVolume.value = String(pct);
+    vcVolume.style.setProperty("--vol-pct", `${pct}%`);
+  }
+
+  function setVolume(vol) {
+    if (!video) return;
+    const v = clamp(vol, 0, 1);
+    video.volume = v;
+    if (v > 0) {
+      lastVolume = v;
+      localStorage.setItem("ascii-volume", String(v));
+      video.muted = false;
+    } else {
+      video.muted = true;
+    }
+    syncVolumeSlider();
+  }
 
   function pokeControls() {
     if (mode !== "video") return;
@@ -1608,10 +1641,13 @@
     if (!video) return;
     if (vcPlay) vcPlay.textContent = video.paused ? "▶" : "❚❚";
     if (vcMute) {
-      vcMute.innerHTML = video.muted ? SVG_MUTE : SVG_SOUND;
-      vcMute.setAttribute("aria-pressed", video.muted ? "true" : "false");
-      vcMute.classList.toggle("active", !video.muted);
+      const isMuted = video.muted || video.volume === 0;
+      vcMute.innerHTML = isMuted ? SVG_MUTE : SVG_SOUND;
+      vcMute.setAttribute("aria-pressed", isMuted ? "true" : "false");
+      vcMute.title = isMuted ? "Unmute (M)" : "Mute (M)";
+      vcMute.classList.toggle("active", !isMuted);
     }
+    syncVolumeSlider();
     if (vcLoop) vcLoop.classList.toggle("active", video.loop);
     if (vcSpeed) vcSpeed.value = String(video.playbackRate);
     updateBgButton();
@@ -1642,7 +1678,15 @@
   }
   function toggleMute() {
     if (mode !== "video" || !video) return;
-    video.muted = !video.muted;
+    if (video.muted || video.volume === 0) {
+      video.muted = false;
+      if (video.volume === 0) video.volume = lastVolume || 0.8;
+      showToast(`Sound on · ${Math.round(video.volume * 100)}%`, 1200);
+    } else {
+      video.muted = true;
+      showToast("Muted", 1200);
+    }
+    updateVideoButtons();
   }
   function toggleBgMode() {
     if (mode !== "video" || !video) return;
@@ -1654,6 +1698,7 @@
 
   if (vcPlay) vcPlay.addEventListener("click", togglePlay);
   if (vcMute) vcMute.addEventListener("click", toggleMute);
+  if (vcVolume) vcVolume.addEventListener("input", () => setVolume(Number(vcVolume.value) / 100));
   if (vcLoop) vcLoop.addEventListener("click", () => {
     if (!video) return;
     video.loop = !video.loop;
@@ -1702,8 +1747,9 @@
     const stream = canvas.captureStream(30);
     // Attach audio track from the video when available and unmuted.
     try {
-      if (!video.muted && typeof video.captureStream === "function") {
-        const audioTracks = video.captureStream().getAudioTracks();
+      const cap = video.captureStream || video.mozCaptureStream;
+      if (!video.muted && typeof cap === "function") {
+        const audioTracks = cap.call(video).getAudioTracks();
         if (audioTracks.length) stream.addTrack(audioTracks[0]);
       }
     } catch { /* fall back to video-only recording */ }
@@ -2214,6 +2260,16 @@ requestAnimationFrame(loop);
     }
     if (e.key === "ArrowRight" && mode === "video" && video && Number.isFinite(video.duration)) {
       video.currentTime = Math.min(video.duration, video.currentTime + 5);
+    }
+    if (e.key === "ArrowUp" && mode === "video" && video) {
+      e.preventDefault();
+      setVolume((video.muted ? 0 : video.volume) + 0.1);
+      showToast(`Volume · ${Math.round(video.volume * 100)}%`, 1000);
+    }
+    if (e.key === "ArrowDown" && mode === "video" && video) {
+      e.preventDefault();
+      setVolume((video.muted ? 0 : video.volume) - 0.1);
+      showToast(video.muted ? "Muted" : `Volume · ${Math.round(video.volume * 100)}%`, 1000);
     }
     if (k === "escape" && calib) { calib = null; showToast(""); }
   });

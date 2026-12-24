@@ -41,7 +41,8 @@ Browsers can't read the pixels of a local file on their own, so a tiny script ba
 | Drop a file / **Open** | Load a different photo or video instantly |
 | `Space` | Play / pause (video mode) |
 | `←` / `→` | Seek backward / forward 5 seconds (video mode) |
-| `M` | Mute / unmute audio (video mode) |
+| `↑` / `↓` | Turn volume up / down 10% (video mode) |
+| `M` | Mute / unmute audio (video mode — audio starts on by default!) |
 | `B` | Toggle background mode: **Full** vs **Cutout** (video mode) |
 | `E` | Start / stop recording the ASCII video as `sam.animation.webm` (video mode) |
 | `K` | Open **Export Code** (`</> Code`) to copy/download ASCII text, colored HTML, or standalone animated HTML code |

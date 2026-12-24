@@ -476,6 +476,35 @@ body[data-theme="paper"] #video-controls select option { background: #f6f5f1; co
 #vc-code { border-color: var(--border) !important; }
 @keyframes rec-blink { 50% { opacity: 0.45; } }
 
+#vc-volume {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 60px;
+  height: 18px;
+  background: transparent;
+  cursor: pointer;
+}
+#vc-volume::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 999px;
+  background: linear-gradient(to right, var(--accent) 0%, var(--accent) var(--vol-pct, 100%), var(--border-hi) var(--vol-pct, 100%), var(--border-hi) 100%);
+}
+#vc-volume::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 9px;
+  height: 9px;
+  margin-top: -3px;
+  border-radius: 50%;
+  background: var(--accent);
+  transition: transform 0.12s ease;
+}
+#vc-volume:hover::-webkit-slider-thumb { transform: scale(1.25); }
+#vc-volume::-moz-range-track { height: 3px; border-radius: 999px; background: var(--border-hi); }
+#vc-volume::-moz-range-progress { height: 3px; border-radius: 999px; background: var(--accent); }
+#vc-volume::-moz-range-thumb { width: 9px; height: 9px; border: none; border-radius: 50%; background: var(--accent); }
+@media (max-width: 640px) { #vc-volume { display: none; } }
+
 #vc-seek {
   -webkit-appearance: none;
   appearance: none;
