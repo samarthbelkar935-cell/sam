@@ -10,12 +10,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>sam.animation</title>
   <link rel="stylesheet" href="style.css" />
-  <link rel="stylesheet" href="launcher-section.css" />
 </head>
 <body data-mode="none">
   <canvas id="portrait" aria-label="An animated portrait or video drawn with ASCII characters"></canvas>
 
-  <!-- Scrollable Welcome + Raycast Launcher feature demonstration (shown when no media is loaded) -->
+  <!-- Welcome Launcher (shown when no media is loaded) -->
   <div id="welcome" class="is-hidden" aria-hidden="true">
     <section class="studio-hero">
       <div class="hero-backdrop" aria-hidden="true"></div>
@@ -62,11 +61,7 @@
           </div>
         </div>
       </main>
-      <a class="scroll-cue" href="#launcher-demo-mount">Launcher feature demonstration ↓</a>
     </section>
-
-    <!-- Exact Raycast "Launcher feature demonstration" section from 21st.dev -->
-    <div id="launcher-demo-mount"></div>
 
     <footer class="site-copyright" aria-label="Copyright and license">
       <span>© 2026 Samarth Belkar · <strong>sam.animation</strong></span>
@@ -262,6 +257,5 @@
   <!-- Your own photo/video + settings (created by tools/embed-photo.js, never committed) -->
   <script src="my-portrait.js" onerror="this.remove()"></script>
   <script src="sam.animation.js"></script>
-  <script src="launcher-demo.js"></script>
 </body>
 </html>

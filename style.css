@@ -3,6 +3,12 @@
  * Copyright (c) 2026 Samarth Belkar (MIT License)
  * Based on Animated ASCII Portrait (MIT License).
  */
+@font-face {
+  font-family: Inter;
+  src: url('https://assets.21st.dev/42nd/studio/8e35d66a38ff7423d76fb249edd8c8c0a4217e67a5dda3a8d8d34eb93cccdcd8/assets/asset-13.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
 :root {
   --font-ui: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -70,23 +76,24 @@ body[data-mode="photo"], body[data-mode="video"] { overflow: hidden; touch-actio
 #code-modal.is-hidden .code-card { transform: translateY(10px) scale(0.985); }
 #code-video-options[hidden] { display: none; }
 
-/* ---------------- Welcome Launcher + Raycast Demo Page ---------------- */
+/* ---------------- Welcome Launcher ---------------- */
 #welcome {
   position: relative;
   z-index: 10;
   min-height: 100vh;
+  display: flex;
+  flex-direction: column;
   background: #08090b;
   color: #fff;
 }
 .studio-hero {
   position: relative;
-  min-height: min(620px, 86vh);
+  flex: 1;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 56px 20px 28px;
-  gap: 24px;
+  padding: 40px 20px;
   overflow: hidden;
 }
 .hero-backdrop {
@@ -197,17 +204,6 @@ kbd {
   justify-content: center;
 }
 body[data-theme="paper"] kbd { color: var(--fg); background: rgba(0, 0, 0, 0.08); }
-
-.scroll-cue {
-  position: relative;
-  z-index: 2;
-  font-size: 13px;
-  font-weight: 500;
-  color: rgba(255, 255, 255, 0.48);
-  text-decoration: none;
-  transition: color 0.2s ease;
-}
-.scroll-cue:hover { color: #fff; }
 
 /* ---------------- Palette Chips ---------------- */
 .vibe-chip {
